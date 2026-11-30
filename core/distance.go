@@ -38,5 +38,10 @@ func DotProductDistance(a, b []float32) float32 {
 	for i, value := range a {
 		dot += float64(value) * float64(b[i])
 	}
+
+	if dot == 0 {
+		return 0 // retornava -0 e aparecia -0 no json antes
+	}
+
 	return float32(-dot)
 }
