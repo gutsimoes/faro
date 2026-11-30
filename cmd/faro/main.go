@@ -1,9 +1,12 @@
 package main
 
 import (
+	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
+	"os"
 
 	"github.com/gutsimoes/faro/server"
 )
@@ -11,8 +14,39 @@ import (
 const version = "0.0-dev"
 
 func main() {
+	if len(os.Args) < 2 {
+		serve()
+		return
+	}
+	var err error
+	switch os.Args[1] {
+	case "train":
+		err = runTrain(os.Args[2:], os.Stderr)
+	case "similar":
+		err = runSimilar(os.Args[2:], os.Stdout)
+	default:
+		serve()
+		return
+	}
+	if err != nil && !errors.Is(err, flag.ErrHelp) {
+		log.Fatal(err)
+	}
+}
+
+// serve runs the HTTP API.
+func serve() {
 	addr := flag.String("addr", ":8080", "address to listen on")
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "usage: faro [-addr address]   serve the HTTP API")
+		fmt.Fprintln(flag.CommandLine.Output(), "       faro train -h           train word vectors")
+		fmt.Fprintln(flag.CommandLine.Output(), "       faro similar -h         find the nearest words")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
+	// A mistyped subcommand ends up here; refuse it instead of serving.
+	if flag.NArg() > 0 {
+		log.Fatalf("unknown command %q (want train, similar, or no command to serve)", flag.Arg(0))
+	}
 
 	log.Printf("faro %s listening on %s", version, *addr)
 	log.Fatal(http.ListenAndServe(*addr, server.NewHandler()))
