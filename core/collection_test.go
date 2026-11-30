@@ -60,7 +60,7 @@ func TestInsertCopiesVector(t *testing.T) {
 	}
 	vec[0] = 100 // changing the caller's slice must not change the stored vector
 
-	got, err := c.Search([]float32{1, 1}, 1)
+	got, err := c.Search([]float32{1, 1}, 1, L2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestSearchOrdersByDistance(t *testing.T) {
 		}
 	}
 
-	got, err := c.Search([]float32{0, 0}, 3)
+	got, err := c.Search([]float32{0, 0}, 3, L2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestSearchBreaksTiesByID(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := c.Search([]float32{0, 0}, 3)
+	got, err := c.Search([]float32{0, 0}, 3, L2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,10 +149,48 @@ func TestSearchBreaksTiesByID(t *testing.T) {
 	}
 }
 
+func TestSearchUsesMetricForRanking(t *testing.T) {
+	tests := []struct {
+		name   string
+		metric Metric
+		wantID string
+	}{
+		{"L2", L2, "b"},
+		{"cosine", CosineDistance, "a"},
+		{"dot product", DotProductDistance, "a"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestCollection(t)
+			if err := c.Insert("a", []float32{10, 0}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Insert("b", []float32{1, 1}); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := c.Search([]float32{1, 0}, 2, tt.metric)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got[0].ID != tt.wantID {
+				t.Errorf("first result = %q, want %q", got[0].ID, tt.wantID)
+			}
+		})
+	}
+}
+
+func TestSearchRejectsNilMetric(t *testing.T) {
+	c := newTestCollection(t)
+	if got, err := c.Search([]float32{0, 0}, 1, nil); err == nil || got != nil {
+		t.Errorf("Search with nil metric = %v, %v; want an error and no results", got, err)
+	}
+}
+
 func TestSearchEdgeCases(t *testing.T) {
 	c := newTestCollection(t)
 
-	got, err := c.Search([]float32{0, 0}, 5)
+	got, err := c.Search([]float32{0, 0}, 5, L2)
 	if err != nil || len(got) != 0 {
 		t.Errorf("empty collection: got %v, %v; want no results and no error", got, err)
 	}
@@ -160,15 +198,15 @@ func TestSearchEdgeCases(t *testing.T) {
 	if err := c.Insert("a", []float32{1, 1}); err != nil {
 		t.Fatal(err)
 	}
-	got, err = c.Search([]float32{0, 0}, 10)
+	got, err = c.Search([]float32{0, 0}, 10, L2)
 	if err != nil || len(got) != 1 {
 		t.Errorf("k larger than Len: got %v, %v; want 1 result", got, err)
 	}
 
-	if _, err := c.Search([]float32{0, 0}, 0); err == nil {
+	if _, err := c.Search([]float32{0, 0}, 0, L2); err == nil {
 		t.Error("k=0: want error")
 	}
-	if _, err := c.Search([]float32{0, 0, 0}, 1); err == nil {
+	if _, err := c.Search([]float32{0, 0, 0}, 1, L2); err == nil {
 		t.Error("wrong query dimension: want error")
 	}
 }
