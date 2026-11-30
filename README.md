@@ -2,7 +2,7 @@
 
 **Vector search with a good nose.**
 
-Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory. The HTTP API for vectors, on-disk persistence, and HNSW indexing are planned.
+Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics. It also trains its own word vectors with word2vec, so there is something meaningful to search. The HTTP API for vectors, on-disk persistence, and HNSW indexing are planned.
 
 > **Status:** early development. Not production-ready. APIs and file formats will change.
 
@@ -12,10 +12,14 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 
 ## Goals
 
-**Core**
+**Done**
 - In-memory collection of vectors with exact (brute-force) k-nearest-neighbor search
 - Parallel exact search with cancellation and a benchmark against sequential search
-- Distance metrics: cosine, Euclidean (L2), dot product
+- Distance metrics: cosine, Euclidean (L2), dot product, chosen per search
+- Word vectors trained from scratch (word2vec skip-gram with negative sampling), in parallel and reproducibly
+- Loading word vectors in the word2vec, GloVe, and fastText text format, and finding the nearest words to a word
+
+**Core, planned**
 - Simple HTTP API to insert and query vectors
 - On-disk persistence
 
@@ -30,6 +34,55 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 `Collection.SearchParallel(ctx, query, k, workers)` splits the collection into blocks and scans them using up to `workers` goroutines. Each worker sends its best `k` candidates through a channel, and the caller ranks those candidates for the final result. Both methods order neighbors by ascending L2 distance and break ties by ID. Use a positive worker count.
 
 The collection holds a read lock until all workers submit their candidates. Workers check the context between distance calculations. A canceled query waits for its workers to finish and returns the context error. Sorts already in progress run to completion.
+
+`Collection.SearchWithMetric(query, k, metric)` ranks by any `Metric`, a function where smaller means closer: `L2`, `CosineDistance` (one minus cosine similarity), or `DotProductDistance` (the negated dot product). `Search` is `SearchWithMetric` with `L2`. `Collection.SearchByID(id, k, metric)` searches around a stored vector and never returns that item itself. `SearchParallel` still uses L2 only.
+
+## Word vectors
+
+Package `word2vec` trains word vectors from scratch with skip-gram and negative sampling, as the original word2vec does: lowercase tokens, a minimum word count, subsampling of frequent words, negative samples drawn from word counts raised to 0.75, a randomly shrunk context window, and a linearly decaying learning rate. It uses only the standard library.
+
+Download [text8](http://mattmahoney.net/dc/text8.zip) and unzip it into the git-ignored `data/` folder with `unzip text8.zip -d data`. Then:
+
+```sh
+go run ./cmd/faro train -corpus data/text8 -out data/vectors.txt
+go run ./cmd/faro similar -vectors data/vectors.txt -word king,france,computer -k 10
+```
+
+`train` writes a `count dim` header, then one word and its values per line. `similar` loads that format, or GloVe and fastText `.vec` files, into a collection and prints each word's nearest neighbors by cosine similarity. Without a subcommand, `faro` still starts the HTTP server.
+
+On text8 with the defaults (100 dimensions, 5 epochs, 8 workers), training took 7 min 58 s. The first neighbors were:
+
+| Word | Nearest words (cosine similarity) |
+| --- | --- |
+| king | prince 0.732, canute 0.720, haakon 0.705, vii 0.697, queen 0.693 |
+| france | belgium 0.792, spain 0.787, italy 0.738, portugal 0.721, netherlands 0.714 |
+| computer | computers 0.757, computing 0.730, hardware 0.722, hypermedia 0.707, hardwired 0.697 |
+| brazil | argentina 0.828, uruguay 0.785, bolivia 0.778, colombia 0.760, chile 0.755 |
+
+These vectors answer 4,727 of the 12,268 analogy questions from the original word2vec (38.5%), limited like its `compute-accuracy` to the 30,000 most frequent words. The scoring script is not in this repository.
+
+### Rounds instead of Hogwild
+
+The original word2vec lets threads write the shared weights without locks (Hogwild). In Go that is a data race, and no two runs give the same vectors. Faro trains in rounds instead. Up to 8 shards of about 100 tokens train in parallel on private copies of the rows they touch. Then each worker adds the changes to its own range of rows, in shard order.
+
+`go test -race` passes, and `TestTrainIsDeterministic` checks that 1, 2, 3, and 8 workers give bit-identical vectors. That holds within a build: on arm64 or with `GOAMD64=v3`, Go may fuse multiply-adds and round differently.
+
+The cost is that shards read weights up to one round old, so rounds must stay small. After 5 epochs on the first 10 MB of text8, analogy accuracy was 7.2% for sequential training, 7.9% with 8 shards per round, and 5.6% with 32. Averaging the changes instead of summing them made unrelated words nearly identical. Small vocabularies get fewer shards per round: one per 2,000 words.
+
+One epoch on the first 10 MB of text8, as medians of five runs on Windows 11 with Go 1.27.4 and an Intel Core i7-1165G7 (4 cores, 8 threads), plugged in:
+
+```sh
+go test ./word2vec -run '^$' -bench '^BenchmarkTrain$' -benchtime=1x -count=5
+```
+
+| Workers | Time | Words/s | Speedup |
+| ---: | ---: | ---: | ---: |
+| 1 | 26.19 s | 62,018 | 1.00× |
+| 2 | 14.94 s | 108,698 | 1.75× |
+| 4 | 11.10 s | 146,390 | 2.36× |
+| 8 | 8.25 s | 196,825 | 3.17× |
+
+The run with one worker varied from 22.2 s to 27.4 s. The benchmark is skipped if `data/text8` is missing.
 
 ## Benchmarks
 
