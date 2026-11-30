@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"slices"
 	"sync"
 	"testing"
@@ -13,7 +14,7 @@ import (
 func TestSearchParallelMatchesSequential(t *testing.T) {
 	c := newTestCollection(t)
 	query := []float32{0, 0}
-	got, err := c.SearchParallel(t.Context(), query, 3, 4)
+	got, err := c.SearchParallel(t.Context(), query, 3, 4, L2)
 	if err != nil || got == nil || len(got) != 0 {
 		t.Fatalf("empty collection: got %v, %v; want an empty slice", got, err)
 	}
@@ -34,16 +35,81 @@ func TestSearchParallelMatchesSequential(t *testing.T) {
 	}
 
 	for _, k := range []int{1, 2, 3, 5, 7} {
-		want, err := c.Search(query, k)
+		want, err := c.Search(query, k, L2)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, workers := range []int{1, 2, 3, 8} {
-			got, err := c.SearchParallel(t.Context(), query, k, workers)
+			got, err := c.SearchParallel(t.Context(), query, k, workers, L2)
 			if err != nil || !slices.Equal(got, want) {
 				t.Errorf("k=%d workers=%d: got %v, %v; want %v", k, workers, got, err, want)
 			}
 		}
+	}
+}
+
+func TestSearchParallelMatchesSequentialForMetricsOnRandomData(t *testing.T) {
+	c, err := NewCollection(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Insert("tie-a", []float32{2, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Insert("tie-b", []float32{2, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	for i := range 128 {
+		vec := []float32{
+			float32(rng.Intn(11) - 5),
+			float32(rng.Intn(11) - 5),
+			float32(rng.Intn(11) - 5),
+		}
+		if err := c.Insert(fmt.Sprintf("random-%03d", i), vec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	query := []float32{1, 0, 0}
+	metrics := []struct {
+		name   string
+		metric Metric
+	}{
+		{"L2", L2},
+		{"cosine", CosineDistance},
+		{"dot product", DotProductDistance},
+	}
+	for _, tc := range metrics {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := c.Search(query, c.Len(), tc.metric)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasTie := false
+			for i := 1; i < len(want); i++ {
+				if want[i-1].Distance == want[i].Distance {
+					hasTie = true
+					break
+				}
+			}
+			if !hasTie {
+				t.Fatal("test data has no tied distances")
+			}
+
+			got, err := c.SearchParallel(t.Context(), query, c.Len(), 4, tc.metric)
+			if err != nil || !slices.Equal(got, want) {
+				t.Errorf("SearchParallel = %v, %v; want %v", got, err, want)
+			}
+		})
+	}
+}
+
+func TestSearchParallelRejectsNilMetric(t *testing.T) {
+	c := newTestCollection(t)
+	if got, err := c.SearchParallel(t.Context(), []float32{0, 0}, 1, 1, nil); err == nil || got != nil {
+		t.Errorf("SearchParallel with nil metric = %v, %v; want an error and no results", got, err)
 	}
 }
 
@@ -59,7 +125,7 @@ func TestSearchParallelRejectsInvalidInput(t *testing.T) {
 		{[]float32{0, 0}, 0, 1},
 		{[]float32{0}, 1, 1},
 	} {
-		if got, err := c.SearchParallel(t.Context(), tc.query, tc.k, tc.workers); err == nil || got != nil {
+		if got, err := c.SearchParallel(t.Context(), tc.query, tc.k, tc.workers, L2); err == nil || got != nil {
 			t.Errorf("SearchParallel(%v, %d, %d) = %v, %v; want an error and no results", tc.query, tc.k, tc.workers, got, err)
 		}
 	}
@@ -81,7 +147,7 @@ func TestSearchParallelCanceledContext(t *testing.T) {
 		{ctx, context.Canceled},
 		{expired, context.DeadlineExceeded},
 	} {
-		got, err := c.SearchParallel(tc.ctx, []float32{0, 0}, 1, 2)
+		got, err := c.SearchParallel(tc.ctx, []float32{0, 0}, 1, 2, L2)
 		if !errors.Is(err, tc.want) || got != nil {
 			t.Errorf("got %v, %v; want nil results and %v", got, err, tc.want)
 		}
@@ -96,7 +162,7 @@ func TestSearchParallelCancelsDuringScan(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	got, err := c.SearchParallel(cancelOnScanContext{ctx, cancel}, []float32{0, 0}, 1, 1)
+	got, err := c.SearchParallel(cancelOnScanContext{ctx, cancel}, []float32{0, 0}, 1, 1, L2)
 	if !errors.Is(err, context.Canceled) || got != nil {
 		t.Fatalf("got %v, %v; want nil results and context.Canceled", got, err)
 	}
@@ -142,12 +208,12 @@ func TestConcurrentInsertAndSearch(t *testing.T) {
 					t.Errorf("Get(origin): got %v, %t; want %v, true", vec, found, query)
 					return
 				}
-				got, err := c.Search(query, 1)
+				got, err := c.Search(query, 1, L2)
 				if err != nil || !slices.Equal(got, want) {
 					t.Errorf("Search: got %v, %v; want %v", got, err, want)
 					return
 				}
-				got, err = c.SearchParallel(t.Context(), query, 1, 3)
+				got, err = c.SearchParallel(t.Context(), query, 1, 3, L2)
 				if err != nil || !slices.Equal(got, want) {
 					t.Errorf("SearchParallel: got %v, %v; want %v", got, err, want)
 					return
