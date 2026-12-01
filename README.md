@@ -19,6 +19,7 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 - Word vectors trained from scratch (word2vec skip-gram with negative sampling), in parallel and reproducibly
 - Loading word vectors in the word2vec, GloVe, and fastText text format, and finding the nearest words to a word
 - HNSW index for approximate search, with recall and latency measured against exact search on word vectors
+- `faro bench`: latency, QPS and recall@k on SIFT, checked against its published ground truth
 
 **Core, planned**
 - Simple HTTP API to insert and query vectors
@@ -150,6 +151,36 @@ The table above was measured when every search computed all distances, sorted th
 | 10,000 | 128 | 4 workers | 1,010.6 | 416.5 | 2.43× | 32 → 18 |
 
 With 10,000 vectors, a sequential search now allocates 240 bytes instead of 245,856. The gain is largest with 16 dimensions, where each distance is cheaper to compute, so the old sort was a larger share of each query.
+
+### Latency and recall on SIFT
+
+`faro bench` runs the query set of a [TEXMEX](http://corpus-texmex.irisa.fr/) dataset (128-dimensional SIFT descriptors, L2) and reports p50 and p95 latency per query, queries per second and recall@k against the dataset's ground truth. It measures sequential exact search, `SearchParallel`, and, with `-hnsw`, an HNSW index with the default settings. Before each method it runs a few queries untimed. Download the data into `data/` (it is not committed):
+
+```sh
+cd data
+curl -O ftp://ftp.irisa.fr/local/texmex/corpus/siftsmall.tar.gz   # 10,000 vectors, 5 MB
+curl -O ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz        # 1,000,000 vectors, 168 MB
+tar -xzf siftsmall.tar.gz && tar -xzf sift.tar.gz
+cd ..
+go run ./cmd/faro bench -data data/siftsmall -queries 0 -k 10 -workers 4 -hnsw
+go run ./cmd/faro bench -data data/sift -queries 1000 -k 10 -workers 4
+```
+
+`-data` names a directory `NAME` holding `NAME_base.fvecs`, `NAME_query.fvecs` and `NAME_groundtruth.ivecs`. QPS is the number of queries divided by the sum of their latencies, one query at a time. The output is a Markdown table like the ones below.
+
+Results are medians of three runs on Windows 11 with Go 1.27.4 and an Intel Core i7-1165G7 (4 cores, 8 threads), plugged in, with k=10 and 4 workers. On Windows, latencies come from `QueryPerformanceCounter`, because `time.Now` advanced in steps of about 0.5 ms or more on this machine.
+
+| Dataset | Search | p50 | p95 | QPS | Recall@10 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| siftsmall (10k, 100 queries) | Exact, sequential | 0.978 ms | 1.083 ms | 1,014.8 | 1.0000 |
+| siftsmall (10k, 100 queries) | Exact, 4 workers | 0.473 ms | 0.555 ms | 2,095.6 | 1.0000 |
+| siftsmall (10k, 100 queries) | HNSW, efSearch=64 | 0.149 ms | 0.184 ms | 6,889.5 | 0.9960 |
+| SIFT1M (1M, 1,000 queries) | Exact, sequential | 105.359 ms | 125.309 ms | 9.3 | 0.9994 |
+| SIFT1M (1M, 1,000 queries) | Exact, 4 workers | 37.827 ms | 48.625 ms | 25.1 | 0.9994 |
+
+Building the HNSW index on siftsmall took 3.37 s; it was not run on SIFT1M. Loading SIFT1M took 1.6 s. In one siftsmall run the sequential p95 was 3.718 ms, against about 1.07 ms in the other two.
+
+Exact search on SIFT1M missed 6 of the 10,000 true neighbors. All six are ties: SIFT values are integers, and each returned vector has exactly the same squared distance as the true neighbor it replaced, which ties with the 10th. Faro breaks ties by ID, compared as strings, and the ground truth broke them another way. On siftsmall, exact recall is 1.0 even at k=100 (`TestBenchSIFTSmall`, skipped when the data is missing).
 
 ## Non-goals
 
