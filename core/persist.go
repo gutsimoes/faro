@@ -2,6 +2,7 @@ package core
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -64,4 +65,108 @@ func (c *Collection) Save(w io.Writer) error {
 	}
 
 	return bw.Flush()
+}
+
+// Load reads a binary snapshot from r and reconstructs a Collection.
+func Load(r io.Reader) (*Collection, error) {
+	br := bufio.NewReader(r)
+
+	// Check for starting "FARO" flag
+	var flagBuffer [len(fileFlag)]byte
+	if _, err := io.ReadFull(br, flagBuffer[:]); err != nil {
+		return nil, fmt.Errorf("read start flag: %w", err)
+	}
+	if string(flagBuffer[:]) != fileFlag {
+		return nil, fmt.Errorf("invalid start flag: got %q, wanted %q", flagBuffer, fileFlag)
+	}
+
+	// Read and validate (check file version -> dimension -> vector count) 12-byte header
+	var header [12]byte
+	if _, err := io.ReadFull(br, header[:]); err != nil {
+		return nil, fmt.Errorf("read header: %w", err)
+	}
+
+	version := binary.LittleEndian.Uint32(header[0:4])
+	if version != fileFormatVersion {
+		return nil, fmt.Errorf("unsupported format version: got %d, wanted %d", version, fileFormatVersion)
+	}
+
+	dimensionU32 := binary.LittleEndian.Uint32(header[4:8])
+	vectorCountU32 := binary.LittleEndian.Uint32(header[8:12])
+	if uint64(dimensionU32) > uint64(math.MaxInt) || uint64(vectorCountU32) > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("dimension and/or vector count exceed platform int size (integer overflow)")
+	}
+
+	dimension := int(dimensionU32)
+	vectorCount := int(vectorCountU32)
+	if dimension <= 0 {
+		return nil, fmt.Errorf("invalid dimension: %d (greater than 0 expected)", dimension)
+	}
+	if vectorCount > 0 && dimension > math.MaxInt/vectorCount {
+		return nil, fmt.Errorf("collection size overflows int (dim=%d, count=%d)", dimension, vectorCount)
+	}
+
+	// Read length-prefixed IDs and rebuild the collection lookup map
+	ids := make([]string, 0)
+	pos := make(map[string]int)
+	var lenPrefix [4]byte
+	var idBuffer bytes.Buffer
+
+	for idPosition := 0; idPosition < vectorCount; idPosition++ {
+		if _, err := io.ReadFull(br, lenPrefix[:]); err != nil {
+			return nil, fmt.Errorf("read id length at index %d: %w", idPosition, err)
+		}
+		idLength := binary.LittleEndian.Uint32(lenPrefix[:])
+
+		idBuffer.Reset()
+		if _, err := io.CopyN(&idBuffer, br, int64(idLength)); err != nil {
+			return nil, fmt.Errorf("read id at index %d: %w", idPosition, err)
+		}
+
+		id := idBuffer.String()
+		if _, exists := pos[id]; exists {
+			return nil, fmt.Errorf("duplicate id %q in snapshot", id)
+		}
+		pos[id] = idPosition
+		ids = append(ids, id)
+	}
+
+	// Read raw float32 vector data in chunks to prevent fatal memory errors due to corruption
+	totalFloats := vectorCount * dimension
+	data := make([]float32, 0)
+	const maxChunk = 4096
+	chunk := make([]float32, min(totalFloats, maxChunk))
+
+	for remaining := totalFloats; remaining > 0; {
+		n := min(remaining, len(chunk))
+		if err := binary.Read(br, binary.LittleEndian, chunk[:n]); err != nil {
+			return nil, fmt.Errorf("read vector data: %w", err)
+		}
+		data = append(data, chunk[:n]...)
+		remaining -= n
+	}
+
+	// Verify ending flag (Last bytes)
+	if _, err := io.ReadFull(br, flagBuffer[:]); err != nil {
+		return nil, fmt.Errorf("read end flag: %w", err)
+	}
+	if string(flagBuffer[:]) != fileFlag {
+		return nil, fmt.Errorf("invalid end flag: got %q, want %q", flagBuffer, fileFlag)
+	}
+
+	// Check for trailing data after end flag
+	var extra [1]byte
+	if _, err := io.ReadFull(br, extra[:]); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("unexpected trailing data after end flag")
+		}
+		return nil, fmt.Errorf("verify end of stream: %w", err)
+	}
+
+	return &Collection{
+		dim:  dimension,
+		ids:  ids,
+		data: data,
+		pos:  pos,
+	}, nil
 }
