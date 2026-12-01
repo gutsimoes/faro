@@ -23,7 +23,11 @@ func (c *Collection) SearchParallel(ctx context.Context, query []float32, k, wor
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	results := rankResults(candidates, k)
+	top := newTopK(k, len(candidates))
+	for _, r := range candidates {
+		top.add(r)
+	}
+	results := top.sorted()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -60,23 +64,19 @@ func (c *Collection) parallelCandidates(ctx context.Context, query []float32, k,
 
 func (c *Collection) scanCandidates(ctx context.Context, query []float32, k, start, end int, metric Metric) []Result {
 	done := ctx.Done()
-	results := make([]Result, end-start)
-	for i := range results {
+	// A vector outside its partition's top k cannot be in the global top k.
+	top := newTopK(k, end-start)
+	for pos := start; pos < end; pos++ {
 		select {
 		case <-done:
 			return nil
 		default:
 		}
-		pos := start + i
 		vec := c.data[pos*c.dim : (pos+1)*c.dim]
-		results[i] = Result{ID: c.ids[pos], Distance: metric(query, vec)}
+		top.add(Result{ID: c.ids[pos], Distance: metric(query, vec)})
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
-	// A vector outside its partition's top k cannot be in the global top k.
-	if k < len(results) {
-		return rankResults(results, k)
-	}
-	return results
+	return top.sorted()
 }
