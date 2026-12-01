@@ -100,6 +100,32 @@ func (c *Collection) Search(query []float32, k int, metric Metric) ([]Result, er
 	return rankResults(results, k), nil
 }
 
+// SearchByID returns up to k neighbors of the vector stored under id, excluding id itself.
+func (c *Collection) SearchByID(id string, k int, metric Metric) ([]Result, error) {
+	c.mu.RLock()
+	index, exists := c.pos[id]
+	if !exists {
+		c.mu.RUnlock()
+		return nil, fmt.Errorf("id %q not found", id)
+	}
+	query := c.data[index*c.dim : (index+1)*c.dim]
+	if err := c.validateSearch(query, k, metric); err != nil {
+		c.mu.RUnlock()
+		return nil, err
+	}
+	results := make([]Result, 0, len(c.ids)-1)
+	for i, other := range c.ids {
+		// Skip by position: with ties, the item itself may not rank first.
+		if i == index {
+			continue
+		}
+		vec := c.data[i*c.dim : (i+1)*c.dim]
+		results = append(results, Result{ID: other, Distance: metric(query, vec)})
+	}
+	c.mu.RUnlock()
+	return rankResults(results, k), nil
+}
+
 func rankResults(results []Result, k int) []Result {
 	sort.Slice(results, func(i, j int) bool {
 		if results[i].Distance == results[j].Distance {
