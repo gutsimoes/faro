@@ -83,6 +83,13 @@ func (c *Collection) Get(id string) ([]float32, bool) {
 	return slices.Clone(c.data[start : start+c.dim]), true
 }
 
+// IDs returns a copy of the stored IDs in insertion order.
+func (c *Collection) IDs() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return slices.Clone(c.ids)
+}
+
 // Search returns up to k nearest neighbors of query according to metric.
 // ties are decided by ID so results are always stable. has to scan every vector
 func (c *Collection) Search(query []float32, k int, metric Metric) ([]Result, error) {

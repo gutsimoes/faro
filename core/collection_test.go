@@ -100,6 +100,23 @@ func TestGetMissingID(t *testing.T) {
 	}
 }
 
+func TestIDsReturnsCopyInInsertOrder(t *testing.T) {
+	c := newTestCollection(t)
+	for _, id := range []string{"b", "a", "c"} {
+		if err := c.Insert(id, []float32{1, 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := c.IDs()
+	if want := []string{"b", "a", "c"}; !slices.Equal(ids, want) {
+		t.Fatalf("IDs() = %v, want %v", ids, want)
+	}
+	ids[0] = "changed"
+	if got := c.IDs(); got[0] != "b" {
+		t.Errorf("IDs()[0] after modifying returned slice = %q, want %q", got[0], "b")
+	}
+}
+
 func TestSearchOrdersByDistance(t *testing.T) {
 	c := newTestCollection(t)
 	for id, vec := range map[string][]float32{
