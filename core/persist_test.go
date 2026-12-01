@@ -163,6 +163,17 @@ func TestLoad_Errors(t *testing.T) {
 	badEndFlag := slices.Clone(validBytes)
 	copy(badEndFlag[len(badEndFlag)-len(fileFlag):], "BAD!")
 
+	var nanBuf bytes.Buffer
+	nanCol := &Collection{
+		dim:  2,
+		ids:  []string{"non-finite-vec"},
+		data: []float32{1.0, float32(math.NaN())},
+		pos:  map[string]int{"non-finite-vec": 0},
+	}
+	if err := nanCol.Save(&nanBuf); err != nil {
+		t.Fatalf("setup Save() failed: %v", err)
+	}
+
 	tests := []struct {
 		name    string
 		payload []byte
@@ -214,6 +225,10 @@ func TestLoad_Errors(t *testing.T) {
 		{
 			name:    "trailing bytes after end flag",
 			payload: append(slices.Clone(validBytes), 0x00),
+		},
+		{
+			name:    "non-finite float in vector data",
+			payload: nanBuf.Bytes(),
 		},
 	}
 

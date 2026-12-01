@@ -166,12 +166,21 @@ func Load(r io.Reader) (*Collection, error) {
 		return nil, fmt.Errorf("verify end of stream: %w", err)
 	}
 
-	return &Collection{
+	returnCollection := &Collection{
 		dim:  dimension,
 		ids:  ids,
 		data: data,
 		pos:  pos,
-	}, nil
+	}
+
+	for i := range vectorCount {
+		vec := returnCollection.data[i*dimension : (i+1)*dimension]
+		if err := returnCollection.validate(vec); err != nil {
+			return nil, fmt.Errorf("corrupted vector at index %d (id %q): %w", i, ids[i], err)
+		}
+	}
+
+	return returnCollection, nil
 }
 
 // SaveFile writes the collection to path on disk
