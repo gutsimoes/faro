@@ -83,60 +83,47 @@ func (c *Collection) Get(id string) ([]float32, bool) {
 	return slices.Clone(c.data[start : start+c.dim]), true
 }
 
-// Search returns up to k nearest neighbors of query by L2 distance
+// Search returns up to k nearest neighbors of query according to metric.
 // ties are decided by ID so results are always stable. has to scan every vector
-func (c *Collection) Search(query []float32, k int) ([]Result, error) {
-	return c.SearchWithMetric(query, k, L2)
-}
-
-// Metric scores two vectors of equal length; smaller means closer.
-type Metric func(a, b []float32) float32
-
-// SearchWithMetric is Search ranked by metric instead of L2.
-func (c *Collection) SearchWithMetric(query []float32, k int, metric Metric) ([]Result, error) {
-	if metric == nil {
-		return nil, fmt.Errorf("metric cannot be nil")
-	}
-	if err := c.validateSearch(query, k); err != nil {
+func (c *Collection) Search(query []float32, k int, metric Metric) ([]Result, error) {
+	if err := c.validateSearch(query, k, metric); err != nil {
 		return nil, err
 	}
 	c.mu.RLock()
-	results := c.score(query, metric, -1)
+	results := make([]Result, len(c.ids))
+	for i, id := range c.ids {
+		vec := c.data[i*c.dim : (i+1)*c.dim]
+		results[i] = Result{ID: id, Distance: metric(query, vec)}
+	}
 	c.mu.RUnlock()
+
 	return rankResults(results, k), nil
 }
 
 // SearchByID returns up to k neighbors of the vector stored under id, excluding id itself.
 func (c *Collection) SearchByID(id string, k int, metric Metric) ([]Result, error) {
-	if metric == nil {
-		return nil, fmt.Errorf("metric cannot be nil")
-	}
-	if k <= 0 {
-		return nil, fmt.Errorf("k must be greater than 0, got %d", k)
-	}
 	c.mu.RLock()
 	index, exists := c.pos[id]
 	if !exists {
 		c.mu.RUnlock()
 		return nil, fmt.Errorf("id %q not found", id)
 	}
-	// Skip by position: with ties, the item itself may not rank first.
-	results := c.score(c.data[index*c.dim:(index+1)*c.dim], metric, index)
-	c.mu.RUnlock()
-	return rankResults(results, k), nil
-}
-
-// score scores every vector except position skip. The caller holds the read lock.
-func (c *Collection) score(query []float32, metric Metric, skip int) []Result {
-	results := make([]Result, 0, len(c.ids))
-	for i, id := range c.ids {
-		if i == skip {
+	query := c.data[index*c.dim : (index+1)*c.dim]
+	if err := c.validateSearch(query, k, metric); err != nil {
+		c.mu.RUnlock()
+		return nil, err
+	}
+	results := make([]Result, 0, len(c.ids)-1)
+	for i, other := range c.ids {
+		// Skip by position: with ties, the item itself may not rank first.
+		if i == index {
 			continue
 		}
 		vec := c.data[i*c.dim : (i+1)*c.dim]
-		results = append(results, Result{ID: id, Distance: metric(query, vec)})
+		results = append(results, Result{ID: other, Distance: metric(query, vec)})
 	}
-	return results
+	c.mu.RUnlock()
+	return rankResults(results, k), nil
 }
 
 func rankResults(results []Result, k int) []Result {
@@ -150,9 +137,12 @@ func rankResults(results []Result, k int) []Result {
 	return results[:min(k, len(results))]
 }
 
-func (c *Collection) validateSearch(query []float32, k int) error {
+func (c *Collection) validateSearch(query []float32, k int, metric Metric) error {
 	if k <= 0 {
 		return fmt.Errorf("k must be greater than 0, got %d", k)
+	}
+	if metric == nil {
+		return fmt.Errorf("metric cannot be nil")
 	}
 	return c.validate(query)
 }

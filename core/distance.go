@@ -2,6 +2,11 @@ package core
 
 import "math"
 
+// Metric computes a distance between vectors, with smaller values meaning closer.
+// A Metric must be a pure function with no shared mutable state because SearchParallel
+// calls it from several goroutines.
+type Metric func(a, b []float32) float32
+
 // L2 returns the Euclidean distance between a and b.
 
 func L2(a, b []float32) float32 {
@@ -38,5 +43,10 @@ func DotProductDistance(a, b []float32) float32 {
 	for i, value := range a {
 		dot += float64(value) * float64(b[i])
 	}
+
+	if dot == 0 {
+		return 0 // retornava -0 e aparecia -0 no json antes
+	}
+
 	return float32(-dot)
 }

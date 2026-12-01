@@ -30,12 +30,12 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 
 ## Exact search
 
-`Collection.Search(query, k)` scans the collection sequentially.
-`Collection.SearchParallel(ctx, query, k, workers)` splits the collection into blocks and scans them using up to `workers` goroutines. Each worker sends its best `k` candidates through a channel, and the caller ranks those candidates for the final result. Both methods order neighbors by ascending L2 distance and break ties by ID. Use a positive worker count.
+`Collection.Search(query, k, metric)` scans the collection sequentially.
+`Collection.SearchParallel(ctx, query, k, workers, metric)` splits the collection into blocks and scans them using up to `workers` goroutines. Each worker sends its best `k` candidates through a channel, and the caller ranks those candidates for the final result. Both methods order neighbors by ascending metric distance and break ties by ID. Use a positive worker count and a non-nil metric such as `core.L2`, `core.CosineDistance`, or `core.DotProductDistance`. A metric used with `SearchParallel` must be pure and have no shared mutable state.
 
 The collection holds a read lock until all workers submit their candidates. Workers check the context between distance calculations. A canceled query waits for its workers to finish and returns the context error. Sorts already in progress run to completion.
 
-`Collection.SearchWithMetric(query, k, metric)` ranks by any `Metric`, a function where smaller means closer: `L2`, `CosineDistance` (one minus cosine similarity), or `DotProductDistance` (the negated dot product). `Search` is `SearchWithMetric` with `L2`. `Collection.SearchByID(id, k, metric)` searches around a stored vector and never returns that item itself. `SearchParallel` still uses L2 only.
+`Collection.SearchByID(id, k, metric)` searches around a stored vector with the same validation and ranking as `Search`, and never returns that item itself.
 
 ## Word vectors
 
