@@ -8,3 +8,6 @@
 .idea/
 .vscode/
 .DS_Store
+
+# datasets and trained vectors (never commit data)
+/data/
