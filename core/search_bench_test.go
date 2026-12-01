@@ -19,7 +19,7 @@ func BenchmarkSearch(b *testing.B) {
 				b.Run("sequential", func(b *testing.B) {
 					b.ReportAllocs()
 					for b.Loop() {
-						if _, err := c.Search(query, k); err != nil {
+						if _, err := c.Search(query, k, L2); err != nil {
 							b.Fatal(err)
 						}
 					}
@@ -28,7 +28,7 @@ func BenchmarkSearch(b *testing.B) {
 					b.Run(fmt.Sprintf("parallel/workers=%d", workers), func(b *testing.B) {
 						b.ReportAllocs()
 						for b.Loop() {
-							if _, err := c.SearchParallel(ctx, query, k, workers); err != nil {
+							if _, err := c.SearchParallel(ctx, query, k, workers, L2); err != nil {
 								b.Fatal(err)
 							}
 						}

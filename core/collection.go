@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -73,17 +74,30 @@ func (c *Collection) Insert(id string, vec []float32) error {
 	return nil
 }
 
-// Search returns up to k nearest neighbors of query by L2 distance
+// Get returns a copy of the vector stored under id, or nil and false if absent.
+func (c *Collection) Get(id string) ([]float32, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	index, exists := c.pos[id]
+	if !exists {
+		return nil, false
+	}
+	start := index * c.dim
+	return slices.Clone(c.data[start : start+c.dim]), true
+}
+
+// Search returns up to k nearest neighbors of query according to metric.
 // ties are decided by ID so results are always stable. has to scan every vector
-func (c *Collection) Search(query []float32, k int) ([]Result, error) {
-	if err := c.validateSearch(query, k); err != nil {
+func (c *Collection) Search(query []float32, k int, metric Metric) ([]Result, error) {
+	if err := c.validateSearch(query, k, metric); err != nil {
 		return nil, err
 	}
 	c.mu.RLock()
 	results := make([]Result, len(c.ids))
 	for i, id := range c.ids {
 		vec := c.data[i*c.dim : (i+1)*c.dim]
-		results[i] = Result{ID: id, Distance: L2(query, vec)}
+		results[i] = Result{ID: id, Distance: metric(query, vec)}
 	}
 	c.mu.RUnlock()
 
@@ -101,9 +115,12 @@ func rankResults(results []Result, k int) []Result {
 	return results[:min(k, len(results))]
 }
 
-func (c *Collection) validateSearch(query []float32, k int) error {
+func (c *Collection) validateSearch(query []float32, k int, metric Metric) error {
 	if k <= 0 {
 		return fmt.Errorf("k must be greater than 0, got %d", k)
+	}
+	if metric == nil {
+		return fmt.Errorf("metric cannot be nil")
 	}
 	return c.validate(query)
 }

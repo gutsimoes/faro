@@ -5,21 +5,21 @@ import (
 	"fmt"
 )
 
-// SearchParallel returns the same L2 neighbors as Search using up to workers
+// SearchParallel returns the same neighbors as Search using up to workers
 // goroutines. It stops scanning when ctx is canceled and waits for its workers
 // to finish before returning. It never returns partial results.
-func (c *Collection) SearchParallel(ctx context.Context, query []float32, k, workers int) ([]Result, error) {
+func (c *Collection) SearchParallel(ctx context.Context, query []float32, k, workers int, metric Metric) ([]Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if workers <= 0 {
 		return nil, fmt.Errorf("workers must be greater than 0, got %d", workers)
 	}
-	if err := c.validateSearch(query, k); err != nil {
+	if err := c.validateSearch(query, k, metric); err != nil {
 		return nil, err
 	}
 
-	candidates := c.parallelCandidates(ctx, query, k, workers)
+	candidates := c.parallelCandidates(ctx, query, k, workers, metric)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -30,7 +30,7 @@ func (c *Collection) SearchParallel(ctx context.Context, query []float32, k, wor
 	return results, nil
 }
 
-func (c *Collection) parallelCandidates(ctx context.Context, query []float32, k, workers int) []Result {
+func (c *Collection) parallelCandidates(ctx context.Context, query []float32, k, workers int, metric Metric) []Result {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
@@ -45,7 +45,7 @@ func (c *Collection) parallelCandidates(ctx context.Context, query []float32, k,
 	for i := range workers {
 		end := start + (count-start)/(workers-i)
 		go func(start, end int) {
-			candidates <- c.scanCandidates(ctx, query, k, start, end)
+			candidates <- c.scanCandidates(ctx, query, k, start, end, metric)
 		}(start, end)
 		start = end
 	}
@@ -58,7 +58,7 @@ func (c *Collection) parallelCandidates(ctx context.Context, query []float32, k,
 	return combined
 }
 
-func (c *Collection) scanCandidates(ctx context.Context, query []float32, k, start, end int) []Result {
+func (c *Collection) scanCandidates(ctx context.Context, query []float32, k, start, end int, metric Metric) []Result {
 	done := ctx.Done()
 	results := make([]Result, end-start)
 	for i := range results {
@@ -69,7 +69,7 @@ func (c *Collection) scanCandidates(ctx context.Context, query []float32, k, sta
 		}
 		pos := start + i
 		vec := c.data[pos*c.dim : (pos+1)*c.dim]
-		results[i] = Result{ID: c.ids[pos], Distance: L2(query, vec)}
+		results[i] = Result{ID: c.ids[pos], Distance: metric(query, vec)}
 	}
 	if ctx.Err() != nil {
 		return nil
