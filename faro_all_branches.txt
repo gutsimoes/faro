@@ -1,0 +1,3734 @@
+﻿================ BRANCH: origin/main ================
+--- [origin/main] .github/workflows/ci.yml ---
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Build
+        run: go build ./...
+      - name: Test
+        run: go test ./...
+
+--- [origin/main] README.md ---
+# Faro
+
+**Vector search with a good nose.**
+
+Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics. It also trains its own word vectors with word2vec, so there is something meaningful to search, and has an HNSW index for approximate search. The HTTP API for vectors and on-disk persistence are planned.
+
+> **Status:** early development. Not production-ready. APIs and file formats will change.
+
+## Why this exists
+
+Most people use vector databases as black boxes. Faro exists to understand and document the trade-offs behind them: recall vs. latency, memory cost, index build time, and durability.
+
+## Goals
+
+**Done**
+- In-memory collection of vectors with exact (brute-force) k-nearest-neighbor search
+- Parallel exact search with cancellation and a benchmark against sequential search
+- Distance metrics: cosine, Euclidean (L2), dot product, chosen per search
+- Word vectors trained from scratch (word2vec skip-gram with negative sampling), in parallel and reproducibly
+- Loading word vectors in the word2vec, GloVe, and fastText text format, and finding the nearest words to a word
+- HNSW index for approximate search, with recall and latency measured against exact search on word vectors
+
+**Core, planned**
+- Simple HTTP API to insert and query vectors
+- On-disk persistence
+
+**Stretch**
+- Documentation site about the project and its development
+
+## Exact search
+
+`Collection.Search(query, k, metric)` scans the collection sequentially.
+`Collection.SearchParallel(ctx, query, k, workers, metric)` splits the collection into blocks and scans them using up to `workers` goroutines. Each worker sends its best `k` candidates through a channel, and the caller ranks those candidates for the final result. Both methods order neighbors by ascending metric distance and break ties by ID. Use a positive worker count and a non-nil metric such as `core.L2`, `core.CosineDistance`, or `core.DotProductDistance`. A metric used with `SearchParallel` must be pure and have no shared mutable state.
+
+The collection holds a read lock until all workers submit their candidates. Workers check the context between distance calculations. A canceled query waits for its workers to finish and returns the context error. Sorts already in progress run to completion.
+
+`Collection.SearchByID(id, k, metric)` searches around a stored vector with the same validation and ranking as `Search`, and never returns that item itself.
+
+## Loading word vectors
+
+`dataset.Load` skips malformed vector lines, including invalid values, wrong dimensions, and duplicate words. Its `LoadReport` gives the number skipped and details for the first skipped line. Use `dataset.LoadWithOptions` with `dataset.LoadOptions{Strict: true}` to stop at the first malformed vector instead; strict mode returns no partial collection. Invalid headers and reader errors remain fatal in either mode. The file format and where to get vectors are in [docs/datasets.md](docs/datasets.md).
+
+## HNSW index
+
+Package `hnsw` builds a Hierarchical Navigable Small World graph: every vector is a node in layer 0, and each layer above keeps about 1/M of the nodes below it. A search walks greedily through the upper layers and then keeps the `efSearch` best candidates in layer 0. The answer is approximate, so a true neighbor can be missed.
+
+```go
+ix, err := hnsw.New(dim, core.CosineDistance, hnsw.DefaultConfig())
+err = ix.Insert("king", vec)
+results, err := ix.Search(query, 10)
+```
+
+`Config` has `M` (at most M links per node, 2┬ÀM in layer 0; default 16), `EfConstruction` (candidates while inserting; default 200), `EfSearch` (candidates while searching; default 64) and `Seed`. Node levels come from the seed, so the same seed and insertion order give the same graph. Each node keeps its closest neighbors, and a node with too many links drops the farthest. Searches can run concurrently under a read lock; `Insert` takes the index exclusively. There is no removal or persistence.
+
+`faro similar -index hnsw` answers with the index instead of exact search. For king and brazil it prints the same neighbors as exact search, listed under Word vectors. In one run, `faro similar -word king -k 5` took 44 s with `-index hnsw`, since it builds the index first, and 0.9 s with `-index exact`.
+
+On the vectors from the Word vectors section (71,290 words, 100 dimensions, cosine), with 1,000 words drawn with a fixed seed as queries and k=10, excluding the word itself:
+
+```sh
+go test ./hnsw -run '^$' -bench WordVectors -benchtime=1000x -count=3 -v
+```
+
+| Search | Time per query | Recall@10 | Speedup |
+| --- | ---: | ---: | ---: |
+| Exact (sequential `SearchByID`) | 22.81 ms | reference | 1├ù |
+| HNSW, efSearch=16 | 116.7 ┬Ás | 0.912 | 195├ù |
+| HNSW, efSearch=64 | 313.7 ┬Ás | 0.980 | 73├ù |
+| HNSW, efSearch=256 | 885.5 ┬Ás | 0.996 | 26├ù |
+
+Times are medians of three runs on Windows 11 with Go 1.27.4 and an Intel Core i7-1165G7, plugged in. Recall is the share of the exact top 10 that HNSW also returned, and speedup is the exact median divided by the HNSW median. Building the index took 52.0 s in the benchmark run. Exact search sorts every distance, so its time includes ranking the other 71,289 words. The benchmark is skipped if `data/vectors.txt` is missing.
+
+## Word vectors
+
+Package `word2vec` trains word vectors from scratch with skip-gram and negative sampling, as the original word2vec does: lowercase tokens, a minimum word count, subsampling of frequent words, negative samples drawn from word counts raised to 0.75, a randomly shrunk context window, and a linearly decaying learning rate. It uses only the standard library.
+
+Download [text8](http://mattmahoney.net/dc/text8.zip) and unzip it into the git-ignored `data/` folder with `unzip text8.zip -d data`. Then:
+
+```sh
+go run ./cmd/faro train -corpus data/text8 -out data/vectors.txt
+go run ./cmd/faro similar -vectors data/vectors.txt -word king,france,computer -k 10
+```
+
+`train` writes a `count dim` header, then one word and its values per line. `similar` loads that format, or GloVe and fastText `.vec` files, into a collection and prints each word's nearest neighbors by cosine similarity. Without a subcommand, `faro` still starts the HTTP server.
+
+On text8 with the defaults (100 dimensions, 5 epochs, 8 workers), training took 7 min 58 s. The first neighbors were:
+
+| Word | Nearest words (cosine similarity) |
+| --- | --- |
+| king | prince 0.732, canute 0.720, haakon 0.705, vii 0.697, queen 0.693 |
+| france | belgium 0.792, spain 0.787, italy 0.738, portugal 0.721, netherlands 0.714 |
+| computer | computers 0.757, computing 0.730, hardware 0.722, hypermedia 0.707, hardwired 0.697 |
+| brazil | argentina 0.828, uruguay 0.785, bolivia 0.778, colombia 0.760, chile 0.755 |
+
+These vectors answer 4,727 of the 12,268 analogy questions from the original word2vec (38.5%), limited like its `compute-accuracy` to the 30,000 most frequent words. The scoring script is not in this repository.
+
+### Rounds instead of Hogwild
+
+The original word2vec lets threads write the shared weights without locks (Hogwild). In Go that is a data race, and no two runs give the same vectors. Faro trains in rounds instead. Up to 8 shards of about 100 tokens train in parallel on private copies of the rows they touch. Then each worker adds the changes to its own range of rows, in shard order.
+
+`go test -race` passes, and `TestTrainIsDeterministic` checks that 1, 2, 3, and 8 workers give bit-identical vectors. That holds within a build: on arm64 or with `GOAMD64=v3`, Go may fuse multiply-adds and round differently.
+
+The cost is that shards read weights up to one round old, so rounds must stay small. After 5 epochs on the first 10 MB of text8, analogy accuracy was 7.2% for sequential training, 7.9% with 8 shards per round, and 5.6% with 32. Averaging the changes instead of summing them made unrelated words nearly identical. Small vocabularies get fewer shards per round: one per 2,000 words.
+
+One epoch on the first 10 MB of text8, as medians of five runs on Windows 11 with Go 1.27.4 and an Intel Core i7-1165G7 (4 cores, 8 threads), plugged in:
+
+```sh
+go test ./word2vec -run '^$' -bench '^BenchmarkTrain$' -benchtime=1x -count=5
+```
+
+| Workers | Time | Words/s | Speedup |
+| ---: | ---: | ---: | ---: |
+| 1 | 26.19 s | 62,018 | 1.00├ù |
+| 2 | 14.94 s | 108,698 | 1.75├ù |
+| 4 | 11.10 s | 146,390 | 2.36├ù |
+| 8 | 8.25 s | 196,825 | 3.17├ù |
+
+The run with one worker varied from 22.2 s to 27.4 s. The benchmark is skipped if `data/text8` is missing.
+
+## Benchmarks
+
+```sh
+go test -race ./...
+go test ./core -run '^$' -bench '^BenchmarkSearch$' -benchtime=300ms -count=3 -cpu=4
+```
+
+The benchmark uses `k=10` and the same seeded data and query for every implementation within a scenario. The `-cpu=4` flag sets `GOMAXPROCS` to 4. The timed loop includes each complete query, including ranking and merging candidates. Data generation and insertion happen before timing.
+
+Results below are medians of three runs on Linux amd64 with Go 1.27.1 and an AMD Ryzen 7 7735HS. Times are in microseconds per query. Speedup is sequential time divided by the time with four workers.
+
+| Vectors | Dimensions | Sequential | 1 worker | 2 workers | 4 workers | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 16 | 7.8 | 14.4 | 15.0 | 19.0 | 0.41├ù |
+| 100 | 128 | 14.8 | 21.7 | 22.3 | 24.4 | 0.61├ù |
+| 1,000 | 16 | 108.2 | 123.0 | 94.5 | 78.4 | 1.38├ù |
+| 1,000 | 128 | 184.6 | 205.2 | 153.7 | 111.4 | 1.66├ù |
+| 10,000 | 16 | 1,575.8 | 1,620.9 | 1,072.9 | 615.4 | 2.56├ù |
+| 10,000 | 128 | 2,331.8 | 2,294.5 | 1,734.2 | 857.3 | 2.72├ù |
+
+Sequential search was faster with 100 vectors. With 10,000 vectors and 128 dimensions, four workers cut query time from 2.33 ms to 0.86 ms and increased allocated bytes from 245,856 to 265,024 per query. Across these cases, sequential search made 4 allocations per query and the parallel variants made 12, 19, and 32 with one, two, and four workers respectively.
+
+## Non-goals
+
+Faro is a learning and engineering project, not a production database. It deliberately does not aim to provide sharding, replication, authentication, or a distributed architecture.
+
+## License
+
+Released under the [MIT License](LICENSE).
+
+--- [origin/main] cmd/faro/main.go ---
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+
+	"github.com/gutsimoes/faro/server"
+)
+
+const version = "0.0-dev"
+
+func main() {
+	if len(os.Args) < 2 {
+		serve()
+		return
+	}
+	var err error
+	switch os.Args[1] {
+	case "train":
+		err = runTrain(os.Args[2:], os.Stderr)
+	case "similar":
+		err = runSimilar(os.Args[2:], os.Stdout)
+	default:
+		serve()
+		return
+	}
+	if err != nil && !errors.Is(err, flag.ErrHelp) {
+		log.Fatal(err)
+	}
+}
+
+// serve runs the HTTP API.
+func serve() {
+	addr := flag.String("addr", ":8080", "address to listen on")
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "usage: faro [-addr address]   serve the HTTP API")
+		fmt.Fprintln(flag.CommandLine.Output(), "       faro train -h           train word vectors")
+		fmt.Fprintln(flag.CommandLine.Output(), "       faro similar -h         find the nearest words")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+	// A mistyped subcommand ends up here; refuse it instead of serving.
+	if flag.NArg() > 0 {
+		log.Fatalf("unknown command %q (want train, similar, or no command to serve)", flag.Arg(0))
+	}
+
+	log.Printf("faro %s listening on %s", version, *addr)
+	log.Fatal(http.ListenAndServe(*addr, server.NewHandler()))
+}
+
+--- [origin/main] cmd/faro/main_test.go ---
+package main
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestTrainThenSimilar(t *testing.T) {
+	dir := t.TempDir()
+	corpus := filepath.Join(dir, "corpus.txt")
+	vectors := filepath.Join(dir, "vectors.txt")
+	text := strings.Repeat("the cat eats fish\nthe dog eats meat\nthe car needs fuel\n", 200)
+	if err := os.WriteFile(corpus, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var log bytes.Buffer
+	err := runTrain([]string{"-corpus", corpus, "-out", vectors, "-dim", "8", "-epochs", "1", "-min-count", "1", "-workers", "2"}, &log)
+	if err != nil {
+		t.Fatalf("train: %v\n%s", err, log.String())
+	}
+
+	outputs := map[string]string{}
+	for _, index := range []string{"exact", "hnsw"} {
+		var out bytes.Buffer
+		if err := runSimilar([]string{"-vectors", vectors, "-word", "cat, car", "-k", "3", "-index", index}, &out); err != nil {
+			t.Fatalf("similar -index %s: %v", index, err)
+		}
+		got := out.String()
+		for _, want := range []string{"cat\n", "car\n"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("-index %s: output does not list %q:\n%s", index, want, got)
+			}
+		}
+		if lines := strings.Count(got, "\n"); lines != 2*(1+3) {
+			t.Errorf("-index %s: got %d lines, want a title and 3 neighbors per word:\n%s", index, lines, got)
+		}
+		outputs[index] = got
+	}
+	// With a vocabulary this small, HNSW visits every word and must agree with exact search.
+	if outputs["exact"] != outputs["hnsw"] {
+		t.Errorf("exact and hnsw disagree:\n%s\n%s", outputs["exact"], outputs["hnsw"])
+	}
+
+	if err := runSimilar([]string{"-vectors", vectors, "-word", "cat", "-index", "lsh"}, io.Discard); err == nil {
+		t.Error("unknown index: want an error")
+	}
+}
+
+func TestSimilarSkipsMalformedLines(t *testing.T) {
+	vectors := filepath.Join(t.TempDir(), "vectors.txt")
+	text := "a 1 0\nbad 1 x\nb 0.9 0.1\nc 0 1\n"
+	if err := os.WriteFile(vectors, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := runSimilar([]string{"-vectors", vectors, "-word", "a", "-k", "2"}, &out); err != nil {
+		t.Fatalf("similar: %v", err)
+	}
+	if got := out.String(); !strings.HasPrefix(got, "a\n  b ") || strings.Contains(got, "bad") {
+		t.Errorf("got:\n%s\nwant b first and no bad", got)
+	}
+}
+
+func TestTrainChecksOutputBeforeTraining(t *testing.T) {
+	dir := t.TempDir()
+	corpus := filepath.Join(dir, "corpus.txt")
+	if err := os.WriteFile(corpus, []byte("a b a b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	err := runTrain([]string{"-corpus", corpus, "-out", filepath.Join(dir, "missing", "v.txt"), "-min-count", "1"}, &log)
+	if err == nil {
+		t.Fatal("want an error for an output in a missing directory")
+	}
+	if log.Len() != 0 {
+		t.Errorf("read or trained before failing on the output file:\n%s", log.String())
+	}
+}
+
+func TestTrainCanReplaceItsCorpus(t *testing.T) {
+	dir := t.TempDir()
+	corpus := filepath.Join(dir, "corpus.txt")
+	if err := os.WriteFile(corpus, []byte("a b a b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	if err := runTrain([]string{"-corpus", corpus, "-out", corpus, "-min-count", "1", "-dim", "2", "-epochs", "1"}, &log); err != nil {
+		t.Fatalf("train: %v\n%s", err, log.String())
+	}
+	if got, err := os.ReadFile(corpus); err != nil || !strings.HasPrefix(string(got), "2 2\n") {
+		t.Errorf("corpus.txt = %q, %v; want the vectors", got, err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("got %d files in the directory, want only the output", len(entries))
+	}
+}
+
+func TestTrainFailureKeepsExistingFiles(t *testing.T) {
+	dir := t.TempDir()
+	corpus := filepath.Join(dir, "corpus.txt")
+	out := filepath.Join(dir, "v.txt")
+	corpusText, previous := []byte("a b a b\n"), []byte("1 1\nold 1\n")
+	if err := os.WriteFile(corpus, corpusText, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out, previous, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"bad config", []string{"-corpus", corpus, "-out", out, "-min-count", "1", "-dim", "0"}},
+		// Fails because no word is frequent enough; the corpus must survive.
+		{"output is the corpus", []string{"-corpus", corpus, "-out", corpus, "-min-count", "5"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log bytes.Buffer
+			if err := runTrain(tc.args, &log); err == nil {
+				t.Fatal("want an error")
+			}
+			for path, want := range map[string][]byte{corpus: corpusText, out: previous} {
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+					t.Errorf("%s = %q, %v after a failed run; want it unchanged", filepath.Base(path), got, err)
+				}
+			}
+			if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+				t.Errorf("got %d files in the directory, want only the 2 originals", len(entries))
+			}
+		})
+	}
+}
+
+func TestCommandsRejectBadInput(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func([]string, io.Writer) error
+		args []string
+	}{
+		{"train without corpus", runTrain, []string{"-out", "x.txt"}},
+		{"train without output", runTrain, []string{"-corpus", "x.txt"}},
+		{"train missing corpus file", runTrain, []string{"-corpus", "does-not-exist.txt", "-out", "x.txt"}},
+		{"train output is a directory", runTrain, []string{"-corpus", "main.go", "-out", "."}},
+		{"similar without word", runSimilar, []string{"-vectors", "x.txt"}},
+		{"similar missing file", runSimilar, []string{"-vectors", "does-not-exist.txt", "-word", "a"}},
+		{"unknown flag", runSimilar, []string{"-nope"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := tc.run(tc.args, &out); err == nil {
+				t.Error("want an error")
+			}
+		})
+	}
+}
+
+--- [origin/main] cmd/faro/words.go ---
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/gutsimoes/faro/core"
+	"github.com/gutsimoes/faro/dataset"
+	"github.com/gutsimoes/faro/hnsw"
+	"github.com/gutsimoes/faro/word2vec"
+)
+
+// runTrain implements "faro train".
+func runTrain(args []string, log io.Writer) error {
+	defaults := word2vec.DefaultConfig()
+	flags := flag.NewFlagSet("train", flag.ContinueOnError)
+	flags.SetOutput(log)
+	corpusPath := flags.String("corpus", "", "text file to train on (required)")
+	outPath := flags.String("out", "", "file to write the vectors to (required)")
+	minCount := flags.Int("min-count", 5, "ignore words that occur fewer times")
+	cfg := defaults
+	flags.IntVar(&cfg.Dim, "dim", defaults.Dim, "vector length")
+	flags.IntVar(&cfg.Window, "window", defaults.Window, "maximum context distance")
+	flags.IntVar(&cfg.Negative, "negative", defaults.Negative, "negative samples per context word")
+	flags.Float64Var(&cfg.Sample, "sample", defaults.Sample, "subsampling threshold for frequent words; 0 disables it")
+	flags.Float64Var(&cfg.Alpha, "alpha", defaults.Alpha, "starting learning rate")
+	flags.IntVar(&cfg.Epochs, "epochs", defaults.Epochs, "passes over the corpus")
+	flags.IntVar(&cfg.Workers, "workers", defaults.Workers, "goroutines; small vocabularies use fewer, and the result never changes")
+	flags.Uint64Var(&cfg.Seed, "seed", 1, "random seed; the same seed gives the same vectors")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *corpusPath == "" || *outPath == "" {
+		return errors.New("train needs -corpus and -out")
+	}
+
+	if info, err := os.Stat(*outPath); err == nil && info.IsDir() {
+		return fmt.Errorf("-out %s is a directory", *outPath)
+	}
+	// Write to a temp file renamed on success: a bad path fails fast, a failed run keeps the old file.
+	tmp, err := os.CreateTemp(filepath.Dir(*outPath), ".faro-vectors-*")
+	if err != nil {
+		return err
+	}
+	err = trainTo(tmp, *corpusPath, *minCount, cfg, log)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		// CreateTemp makes the file private; vectors are not secret.
+		err = os.Chmod(tmp.Name(), 0o644)
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), *outPath)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	fmt.Fprintf(log, "wrote %s\n", *outPath)
+	return nil
+}
+
+// trainTo closes the corpus before returning: Windows cannot rename over an open file.
+func trainTo(out io.Writer, corpusPath string, minCount int, cfg word2vec.Config, log io.Writer) error {
+	f, err := os.Open(corpusPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	start := time.Now()
+	corpus, err := word2vec.ReadCorpus(f, minCount)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(log, "read %d tokens, %d words in vocabulary, in %v\n", corpus.Tokens(), len(corpus.Words), time.Since(start).Round(time.Millisecond))
+
+	start = time.Now()
+	model, err := word2vec.Train(corpus, cfg)
+	if err != nil {
+		return err
+	}
+	elapsed := time.Since(start)
+	fmt.Fprintf(log, "trained %d epochs in %v (%.0f words/s)\n",
+		cfg.Epochs, elapsed.Round(time.Millisecond), float64(cfg.Epochs*corpus.Tokens())/elapsed.Seconds())
+	return model.WriteText(out)
+}
+
+// runSimilar implements "faro similar": nearest words by cosine similarity.
+func runSimilar(args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("similar", flag.ContinueOnError)
+	// Keep usage out of redirected output.
+	flags.SetOutput(os.Stderr)
+	vectorsPath := flags.String("vectors", "", "word vectors in text format (required)")
+	words := flags.String("word", "", "comma-separated words to look up (required)")
+	k := flags.Int("k", 10, "neighbors per word")
+	limit := flags.Int("limit", 0, "read only the first N vectors; 0 reads all")
+	index := flags.String("index", "exact", "exact, or hnsw for an approximate index")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *vectorsPath == "" || *words == "" {
+		return errors.New("similar needs -vectors and -word")
+	}
+	if *index != "exact" && *index != "hnsw" {
+		return fmt.Errorf("unknown index %q (want exact or hnsw)", *index)
+	}
+
+	f, err := os.Open(*vectorsPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	vectors, report, err := dataset.Load(f, *limit)
+	if err != nil {
+		return err
+	}
+	if report.SkippedLines > 0 {
+		fmt.Fprintf(os.Stderr, "skipped %d malformed lines, first at %s\n", report.SkippedLines, report.FirstSkippedError)
+	}
+
+	search := func(word string) ([]core.Result, error) {
+		return vectors.SearchByID(word, *k, core.CosineDistance)
+	}
+	if *index == "hnsw" {
+		ix, err := buildIndex(vectors)
+		if err != nil {
+			return err
+		}
+		search = func(word string) ([]core.Result, error) { return ix.SearchByID(word, *k) }
+	}
+
+	for _, word := range strings.Split(*words, ",") {
+		word = strings.TrimSpace(word)
+		results, err := search(word)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(out, word)
+		for _, r := range results {
+			// Print similarity, not distance.
+			fmt.Fprintf(out, "  %-16s %.3f\n", r.ID, 1-r.Distance)
+		}
+	}
+	return nil
+}
+
+// buildIndex copies the vectors into an HNSW index ranked by cosine distance.
+func buildIndex(vectors *core.Collection) (*hnsw.Index, error) {
+	ix, err := hnsw.New(vectors.Dim(), core.CosineDistance, hnsw.DefaultConfig())
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range vectors.IDs() {
+		vec, _ := vectors.Get(id)
+		if err := ix.Insert(id, vec); err != nil {
+			return nil, err
+		}
+	}
+	return ix, nil
+}
+
+--- [origin/main] core/collection.go ---
+package core
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"sync"
+)
+
+// Collection stores vectors of a fixed dimension in one contiguous block
+// Vector i occupies data[i*dim : (i+1)*dim], and ids[i] is the external ID.
+// safe for concurrent use
+
+type Collection struct {
+	mu   sync.RWMutex
+	dim  int
+	data []float32
+	ids  []string
+	pos  map[string]int // external ID -> position
+
+}
+
+type Result struct {
+	ID       string
+	Distance float32
+}
+
+func NewCollection(dim int) (*Collection, error) {
+	if dim <= 0 {
+		return nil, fmt.Errorf("dimension must be greater than 0, got %d", dim)
+	}
+	return &Collection{dim: dim, pos: make(map[string]int)}, nil
+}
+
+// Dim returns the dimensions of the vectors stored in a  collection
+func (c *Collection) Dim() int {
+	return c.dim
+}
+
+// Len returns the number of stored vectores in a collection
+func (c *Collection) Len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.ids)
+}
+
+// Insert stores a copy of the vector in the collection under "id"
+// It rejects empty/duplicate ids and vectors with NaN or infinite values
+// Rejections leave the collection unchganed
+func (c *Collection) Insert(id string, vec []float32) error {
+	if id == "" {
+		return fmt.Errorf("id cannot be blank")
+	}
+
+	if err := c.validate(vec); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock() // unlocks when the function returns
+
+	if _, exists := c.pos[id]; exists {
+		return fmt.Errorf("id %q already exists", id)
+	}
+
+	c.pos[id] = len(c.ids)
+	c.ids = append(c.ids, id)
+	c.data = append(c.data, vec...) //append copies the value into the block
+	return nil
+}
+
+// Get returns a copy of the vector stored under id, or nil and false if absent.
+func (c *Collection) Get(id string) ([]float32, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	index, exists := c.pos[id]
+	if !exists {
+		return nil, false
+	}
+	start := index * c.dim
+	return slices.Clone(c.data[start : start+c.dim]), true
+}
+
+// IDs returns a copy of the stored IDs in insertion order.
+func (c *Collection) IDs() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return slices.Clone(c.ids)
+}
+
+// Search returns up to k nearest neighbors of query according to metric.
+// ties are decided by ID so results are always stable. has to scan every vector
+func (c *Collection) Search(query []float32, k int, metric Metric) ([]Result, error) {
+	if err := c.validateSearch(query, k, metric); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	results := make([]Result, len(c.ids))
+	for i, id := range c.ids {
+		vec := c.data[i*c.dim : (i+1)*c.dim]
+		results[i] = Result{ID: id, Distance: metric(query, vec)}
+	}
+	c.mu.RUnlock()
+
+	return rankResults(results, k), nil
+}
+
+// SearchByID returns up to k neighbors of the vector stored under id, excluding id itself.
+func (c *Collection) SearchByID(id string, k int, metric Metric) ([]Result, error) {
+	c.mu.RLock()
+	index, exists := c.pos[id]
+	if !exists {
+		c.mu.RUnlock()
+		return nil, fmt.Errorf("id %q not found", id)
+	}
+	query := c.data[index*c.dim : (index+1)*c.dim]
+	if err := c.validateSearch(query, k, metric); err != nil {
+		c.mu.RUnlock()
+		return nil, err
+	}
+	results := make([]Result, 0, len(c.ids)-1)
+	for i, other := range c.ids {
+		// Skip by position: with ties, the item itself may not rank first.
+		if i == index {
+			continue
+		}
+		vec := c.data[i*c.dim : (i+1)*c.dim]
+		results = append(results, Result{ID: other, Distance: metric(query, vec)})
+	}
+	c.mu.RUnlock()
+	return rankResults(results, k), nil
+}
+
+func rankResults(results []Result, k int) []Result {
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Distance == results[j].Distance {
+			return results[i].ID < results[j].ID
+		}
+		return results[i].Distance < results[j].Distance
+	})
+
+	return results[:min(k, len(results))]
+}
+
+func (c *Collection) validateSearch(query []float32, k int, metric Metric) error {
+	if k <= 0 {
+		return fmt.Errorf("k must be greater than 0, got %d", k)
+	}
+	if metric == nil {
+		return fmt.Errorf("metric cannot be nil")
+	}
+	return c.validate(query)
+}
+
+func (c *Collection) validate(vec []float32) error {
+	if len(vec) != c.dim {
+		return fmt.Errorf("expected %d dimensions, got %d", c.dim, len(vec))
+	}
+
+	for _, v := range vec {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("values must be finite")
+		}
+	}
+	return nil
+}
+
+--- [origin/main] core/collection_test.go ---
+package core
+
+import (
+	"math"
+	"slices"
+	"testing"
+)
+
+func newTestCollection(t *testing.T) *Collection {
+	t.Helper()
+	c, err := NewCollection(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestNewCollectionRejectsBadDimension(t *testing.T) {
+	for _, dim := range []int{0, -1} {
+		if _, err := NewCollection(dim); err == nil {
+			t.Errorf("NewCollection(%d) = nil error, want error", dim)
+		}
+	}
+}
+
+func TestInsertRejectsInvalidInput(t *testing.T) {
+	c := newTestCollection(t)
+	if err := c.Insert("a", []float32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		id   string
+		vec  []float32
+	}{
+		{"empty id", "", []float32{1, 2}},
+		{"duplicate id", "a", []float32{3, 4}},
+		{"wrong dimension", "b", []float32{1, 2, 3}},
+		{"NaN", "c", []float32{float32(math.NaN()), 0}},
+		{"Inf", "d", []float32{float32(math.Inf(1)), 0}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := c.Insert(tt.id, tt.vec); err == nil {
+				t.Error("want error, got nil")
+			}
+		})
+	}
+	if c.Len() != 1 {
+		t.Errorf("Len() = %d after rejected inserts, want 1", c.Len())
+	}
+}
+
+func TestInsertCopiesVector(t *testing.T) {
+	c := newTestCollection(t)
+	vec := []float32{1, 1}
+	if err := c.Insert("a", vec); err != nil {
+		t.Fatal(err)
+	}
+	vec[0] = 100 // changing the caller's slice must not change the stored vector
+
+	got, err := c.Search([]float32{1, 1}, 1, L2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].Distance != 0 {
+		t.Errorf("distance = %v, want 0", got[0].Distance)
+	}
+}
+
+func TestGetReturnsCopy(t *testing.T) {
+	c := newTestCollection(t)
+	if err := c.Insert("a", []float32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	want := []float32{3, 4}
+	if err := c.Insert("b", want); err != nil {
+		t.Fatal(err)
+	}
+
+	vec, found := c.Get("b")
+	if !found || !slices.Equal(vec, want) {
+		t.Fatalf("Get(b) = %v, %t; want %v, true", vec, found, want)
+	}
+	vec[0] = 100
+	stored, found := c.Get("b")
+	if !found || !slices.Equal(stored, want) {
+		t.Errorf("Get(b) after modifying returned vector = %v, %t; want %v, true", stored, found, want)
+	}
+}
+
+func TestGetMissingID(t *testing.T) {
+	c := newTestCollection(t)
+	if err := c.Insert("a", []float32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if vec, found := c.Get("missing"); vec != nil || found {
+		t.Errorf("Get(missing) = %v, %t; want nil, false", vec, found)
+	}
+}
+
+func TestIDsReturnsCopyInInsertOrder(t *testing.T) {
+	c := newTestCollection(t)
+	for _, id := range []string{"b", "a", "c"} {
+		if err := c.Insert(id, []float32{1, 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := c.IDs()
+	if want := []string{"b", "a", "c"}; !slices.Equal(ids, want) {
+		t.Fatalf("IDs() = %v, want %v", ids, want)
+	}
+	ids[0] = "changed"
+	if got := c.IDs(); got[0] != "b" {
+		t.Errorf("IDs()[0] after modifying returned slice = %q, want %q", got[0], "b")
+	}
+}
+
+func TestSearchOrdersByDistance(t *testing.T) {
+	c := newTestCollection(t)
+	for id, vec := range map[string][]float32{
+		"origin": {0, 0},
+		"near":   {1, 1},
+		"middle": {3, 4},
+		"far":    {10, 10},
+	} {
+		if err := c.Insert(id, vec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := c.Search([]float32{0, 0}, 3, L2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIDs := []string{"origin", "near", "middle"}
+	if len(got) != len(wantIDs) {
+		t.Fatalf("got %d results, want %d", len(got), len(wantIDs))
+	}
+	for i, id := range wantIDs {
+		if got[i].ID != id {
+			t.Errorf("result %d = %q, want %q", i, got[i].ID, id)
+		}
+	}
+	if got[2].Distance != 5 {
+		t.Errorf("distance to middle = %v, want 5", got[2].Distance)
+	}
+}
+
+func TestSearchBreaksTiesByID(t *testing.T) {
+	c := newTestCollection(t)
+	for _, id := range []string{"b", "c", "a"} {
+		if err := c.Insert(id, []float32{1, 0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := c.Search([]float32{0, 0}, 3, L2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"a", "b", "c"} {
+		if got[i].ID != id {
+			t.Errorf("result %d = %q, want %q", i, got[i].ID, id)
+		}
+	}
+}
+
+func TestSearchUsesMetricForRanking(t *testing.T) {
+	tests := []struct {
+		name   string
+		metric Metric
+		wantID string
+	}{
+		{"L2", L2, "b"},
+		{"cosine", CosineDistance, "a"},
+		{"dot product", DotProductDistance, "a"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestCollection(t)
+			if err := c.Insert("a", []float32{10, 0}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Insert("b", []float32{1, 1}); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := c.Search([]float32{1, 0}, 2, tt.metric)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got[0].ID != tt.wantID {
+				t.Errorf("first result = %q, want %q", got[0].ID, tt.wantID)
+			}
+		})
+	}
+}
+
+func TestSearchRejectsNilMetric(t *testing.T) {
+	c := newTestCollection(t)
+	if got, err := c.Search([]float32{0, 0}, 1, nil); err == nil || got != nil {
+		t.Errorf("Search with nil metric = %v, %v; want an error and no results", got, err)
+	}
+}
+
+func TestSearchEdgeCases(t *testing.T) {
+	c := newTestCollection(t)
+
+	got, err := c.Search([]float32{0, 0}, 5, L2)
+	if err != nil || len(got) != 0 {
+		t.Errorf("empty collection: got %v, %v; want no results and no error", got, err)
+	}
+
+	if err := c.Insert("a", []float32{1, 1}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = c.Search([]float32{0, 0}, 10, L2)
+	if err != nil || len(got) != 1 {
+		t.Errorf("k larger than Len: got %v, %v; want 1 result", got, err)
+	}
+
+	if _, err := c.Search([]float32{0, 0}, 0, L2); err == nil {
+		t.Error("k=0: want error")
+	}
+	if _, err := c.Search([]float32{0, 0, 0}, 1, L2); err == nil {
+		t.Error("wrong query dimension: want error")
+	}
+}
+
+func TestL2(t *testing.T) {
+	if got := L2([]float32{0, 0}, []float32{3, 4}); got != 5 {
+		t.Errorf("L2 = %v, want 5", got)
+	}
+	if got := L2([]float32{1, 2, 3}, []float32{1, 2, 3}); got != 0 {
+		t.Errorf("L2 of equal vectors = %v, want 0", got)
+	}
+}
+
+func TestSearchByIDExcludesItself(t *testing.T) {
+	c := newTestCollection(t)
+	for _, item := range []struct {
+		id  string
+		vec []float32
+	}{
+		{"king", []float32{1, 1}},
+		{"a-copy", []float32{1, 1}}, // same vector, sorts before "king" on ties
+		{"queen", []float32{1, 0.9}},
+		{"car", []float32{-1, 0}},
+	} {
+		if err := c.Insert(item.id, item.vec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		k    int
+		want []string
+	}{
+		{1, []string{"a-copy"}},
+		{2, []string{"a-copy", "queen"}},
+		{10, []string{"a-copy", "queen", "car"}},
+	} {
+		got, err := c.SearchByID("king", tc.k, CosineDistance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ids := resultIDs(got); !slices.Equal(ids, tc.want) {
+			t.Errorf("SearchByID(king, %d) = %v, want %v", tc.k, ids, tc.want)
+		}
+	}
+}
+
+func TestSearchByIDRejectsInvalidInput(t *testing.T) {
+	c := newTestCollection(t)
+	if err := c.Insert("a", []float32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		id     string
+		k      int
+		metric Metric
+	}{
+		{"unknown id", "missing", 1, L2},
+		{"k=0", "a", 0, L2},
+		{"nil metric", "a", 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := c.SearchByID(tc.id, tc.k, tc.metric); err == nil || got != nil {
+				t.Errorf("got %v, %v; want nil results and an error", got, err)
+			}
+		})
+	}
+
+	got, err := c.SearchByID("a", 5, L2)
+	if err != nil || len(got) != 0 {
+		t.Errorf("only item: got %v, %v; want no results and no error", got, err)
+	}
+}
+
+func resultIDs(results []Result) []string {
+	ids := make([]string, len(results))
+	for i, r := range results {
+		ids[i] = r.ID
+	}
+	return ids
+}
+
+--- [origin/main] core/distance.go ---
+package core
+
+import "math"
+
+// Metric computes a distance between vectors, with smaller values meaning closer.
+// A Metric must be a pure function with no shared mutable state because SearchParallel
+// calls it from several goroutines.
+type Metric func(a, b []float32) float32
+
+// L2 returns the Euclidean distance between a and b.
+
+func L2(a, b []float32) float32 {
+	var sum float32
+	for i := range a {
+		d := a[i] - b[i]
+		sum += d * d
+	}
+	return float32(math.Sqrt(float64(sum)))
+}
+
+// CosineDistance returns one minus cosine similarity for vectors of equal length.
+// A zero vector is assigned similarity zero, giving distance one.
+func CosineDistance(a, b []float32) float32 {
+	var dot, normA, normB float64
+	for i, value := range a {
+		x, y := float64(value), float64(b[i])
+		dot += x * y
+		normA += x * x
+		normB += y * y
+	}
+	if normA == 0 || normB == 0 {
+		return 1
+	}
+	cosine := dot / (math.Sqrt(normA) * math.Sqrt(normB))
+	// Roundoff can push the cosine slightly outside its mathematical range.
+	return float32(1 - min(1, max(-1, cosine)))
+}
+
+// DotProductDistance returns the negated dot product for vectors of equal length.
+// A larger dot product ranks closer when scores are ordered ascending.
+func DotProductDistance(a, b []float32) float32 {
+	var dot float64
+	for i, value := range a {
+		dot += float64(value) * float64(b[i])
+	}
+
+	if dot == 0 {
+		return 0 // retornava -0 e aparecia -0 no json antes
+	}
+
+	return float32(-dot)
+}
+
+--- [origin/main] core/distance_test.go ---
+package core
+
+import (
+	"math"
+	"testing"
+)
+
+func TestCosineDistance(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a, b []float32
+		want float32
+	}{
+		{"same direction", []float32{1, 2}, []float32{2, 4}, 0},
+		{"perpendicular", []float32{1, 0}, []float32{0, 1}, 1},
+		{"opposite directions", []float32{1, 2}, []float32{-1, -2}, 2},
+		{"diagonal", []float32{1, 0}, []float32{1, 1}, float32(1 - math.Sqrt(0.5))},
+		{"zero first", []float32{0, 0}, []float32{1, 2}, 1},
+		{"zero second", []float32{1, 2}, []float32{0, 0}, 1},
+		{"both zero", []float32{0, 0}, []float32{0, 0}, 1},
+		{"extreme magnitudes", []float32{math.MaxFloat32}, []float32{math.SmallestNonzeroFloat32}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CosineDistance(tc.a, tc.b)
+			if math.IsNaN(float64(got)) || math.Abs(float64(got-tc.want)) > 1e-6 {
+				t.Errorf("CosineDistance(%v, %v) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDotProductDistance(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a, b []float32
+		want float32
+	}{
+		{"positive dot product", []float32{1, 2}, []float32{3, 4}, -11},
+		{"negative dot product", []float32{1, 2}, []float32{-3, -4}, 11},
+		{"zero dot product", []float32{0, 0}, []float32{1, 2}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DotProductDistance(tc.a, tc.b); got != tc.want {
+				t.Errorf("DotProductDistance(%v, %v) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
+--- [origin/main] core/search_bench_test.go ---
+package core
+
+import (
+	"context"
+	"fmt"
+	"math/rand"
+	"strconv"
+	"testing"
+)
+
+func BenchmarkSearch(b *testing.B) {
+	const k = 10
+	ctx := context.Background()
+	for _, size := range []int{100, 1000, 10000} {
+		for _, dim := range []int{16, 128} {
+			b.Run(fmt.Sprintf("n=%d/d=%d", size, dim), func(b *testing.B) {
+				c, query := benchmarkCollection(b, size, dim)
+
+				b.Run("sequential", func(b *testing.B) {
+					b.ReportAllocs()
+					for b.Loop() {
+						if _, err := c.Search(query, k, L2); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+				for _, workers := range []int{1, 2, 4} {
+					b.Run(fmt.Sprintf("parallel/workers=%d", workers), func(b *testing.B) {
+						b.ReportAllocs()
+						for b.Loop() {
+							if _, err := c.SearchParallel(ctx, query, k, workers, L2); err != nil {
+								b.Fatal(err)
+							}
+						}
+					})
+				}
+			})
+		}
+	}
+}
+
+func benchmarkCollection(b *testing.B, size, dim int) (*Collection, []float32) {
+	b.Helper()
+	c, err := NewCollection(dim)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	vec := make([]float32, dim)
+	for i := range size {
+		for j := range vec {
+			vec[j] = rng.Float32()
+		}
+		if err := c.Insert(strconv.Itoa(i), vec); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	query := make([]float32, dim)
+	for i := range query {
+		query[i] = rng.Float32()
+	}
+	return c, query
+}
+
+--- [origin/main] core/search_parallel.go ---
+package core
+
+import (
+	"context"
+	"fmt"
+)
+
+// SearchParallel returns the same neighbors as Search using up to workers
+// goroutines. It stops scanning when ctx is canceled and waits for its workers
+// to finish before returning. It never returns partial results.
+func (c *Collection) SearchParallel(ctx context.Context, query []float32, k, workers int, metric Metric) ([]Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if workers <= 0 {
+		return nil, fmt.Errorf("workers must be greater than 0, got %d", workers)
+	}
+	if err := c.validateSearch(query, k, metric); err != nil {
+		return nil, err
+	}
+
+	candidates := c.parallelCandidates(ctx, query, k, workers, metric)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	results := rankResults(candidates, k)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (c *Collection) parallelCandidates(ctx context.Context, query []float32, k, workers int, metric Metric) []Result {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	count := len(c.ids)
+	workers = min(workers, count)
+	if workers == 0 || ctx.Err() != nil {
+		return []Result{}
+	}
+
+	candidates := make(chan []Result, workers)
+	start := 0
+	for i := range workers {
+		end := start + (count-start)/(workers-i)
+		go func(start, end int) {
+			candidates <- c.scanCandidates(ctx, query, k, start, end, metric)
+		}(start, end)
+		start = end
+	}
+
+	// Drain all workers before unlocking the collection, even on cancellation.
+	var combined []Result
+	for range workers {
+		combined = append(combined, (<-candidates)...)
+	}
+	return combined
+}
+
+func (c *Collection) scanCandidates(ctx context.Context, query []float32, k, start, end int, metric Metric) []Result {
+	done := ctx.Done()
+	results := make([]Result, end-start)
+	for i := range results {
+		select {
+		case <-done:
+			return nil
+		default:
+		}
+		pos := start + i
+		vec := c.data[pos*c.dim : (pos+1)*c.dim]
+		results[i] = Result{ID: c.ids[pos], Distance: metric(query, vec)}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	// A vector outside its partition's top k cannot be in the global top k.
+	if k < len(results) {
+		return rankResults(results, k)
+	}
+	return results
+}
+
+--- [origin/main] core/search_parallel_test.go ---
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestSearchParallelMatchesSequential(t *testing.T) {
+	c := newTestCollection(t)
+	query := []float32{0, 0}
+	got, err := c.SearchParallel(t.Context(), query, 3, 4, L2)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty collection: got %v, %v; want an empty slice", got, err)
+	}
+
+	for _, item := range []struct {
+		id  string
+		vec []float32
+	}{
+		{"z", []float32{1, 0}},
+		{"far", []float32{3, 4}},
+		{"b", []float32{0, 1}},
+		{"origin", []float32{0, 0}},
+		{"a", []float32{-1, 0}},
+	} {
+		if err := c.Insert(item.id, item.vec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, k := range []int{1, 2, 3, 5, 7} {
+		want, err := c.Search(query, k, L2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, workers := range []int{1, 2, 3, 8} {
+			got, err := c.SearchParallel(t.Context(), query, k, workers, L2)
+			if err != nil || !slices.Equal(got, want) {
+				t.Errorf("k=%d workers=%d: got %v, %v; want %v", k, workers, got, err, want)
+			}
+		}
+	}
+}
+
+func TestSearchParallelMatchesSequentialForMetricsOnRandomData(t *testing.T) {
+	c, err := NewCollection(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Insert("tie-a", []float32{2, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Insert("tie-b", []float32{2, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	for i := range 128 {
+		vec := []float32{
+			float32(rng.Intn(11) - 5),
+			float32(rng.Intn(11) - 5),
+			float32(rng.Intn(11) - 5),
+		}
+		if err := c.Insert(fmt.Sprintf("random-%03d", i), vec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	query := []float32{1, 0, 0}
+	metrics := []struct {
+		name   string
+		metric Metric
+	}{
+		{"L2", L2},
+		{"cosine", CosineDistance},
+		{"dot product", DotProductDistance},
+	}
+	for _, tc := range metrics {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := c.Search(query, c.Len(), tc.metric)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasTie := false
+			for i := 1; i < len(want); i++ {
+				if want[i-1].Distance == want[i].Distance {
+					hasTie = true
+					break
+				}
+			}
+			if !hasTie {
+				t.Fatal("test data has no tied distances")
+			}
+
+			got, err := c.SearchParallel(t.Context(), query, c.Len(), 4, tc.metric)
+			if err != nil || !slices.Equal(got, want) {
+				t.Errorf("SearchParallel = %v, %v; want %v", got, err, want)
+			}
+		})
+	}
+}
+
+func TestSearchParallelRejectsNilMetric(t *testing.T) {
+	c := newTestCollection(t)
+	if got, err := c.SearchParallel(t.Context(), []float32{0, 0}, 1, 1, nil); err == nil || got != nil {
+		t.Errorf("SearchParallel with nil metric = %v, %v; want an error and no results", got, err)
+	}
+}
+
+func TestSearchParallelRejectsInvalidInput(t *testing.T) {
+	c := newTestCollection(t)
+	for _, tc := range []struct {
+		query   []float32
+		k       int
+		workers int
+	}{
+		{[]float32{0, 0}, 1, 0},
+		{[]float32{0, 0}, 1, -1},
+		{[]float32{0, 0}, 0, 1},
+		{[]float32{0}, 1, 1},
+	} {
+		if got, err := c.SearchParallel(t.Context(), tc.query, tc.k, tc.workers, L2); err == nil || got != nil {
+			t.Errorf("SearchParallel(%v, %d, %d) = %v, %v; want an error and no results", tc.query, tc.k, tc.workers, got, err)
+		}
+	}
+}
+
+func TestSearchParallelCanceledContext(t *testing.T) {
+	c := newTestCollection(t)
+	if err := c.Insert("a", []float32{1, 1}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, cancelDeadline := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancelDeadline()
+	for _, tc := range []struct {
+		ctx  context.Context
+		want error
+	}{
+		{ctx, context.Canceled},
+		{expired, context.DeadlineExceeded},
+	} {
+		got, err := c.SearchParallel(tc.ctx, []float32{0, 0}, 1, 2, L2)
+		if !errors.Is(err, tc.want) || got != nil {
+			t.Errorf("got %v, %v; want nil results and %v", got, err, tc.want)
+		}
+	}
+}
+
+func TestSearchParallelCancelsDuringScan(t *testing.T) {
+	c := newTestCollection(t)
+	if err := c.Insert("a", []float32{1, 1}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	got, err := c.SearchParallel(cancelOnScanContext{ctx, cancel}, []float32{0, 0}, 1, 1, L2)
+	if !errors.Is(err, context.Canceled) || got != nil {
+		t.Fatalf("got %v, %v; want nil results and context.Canceled", got, err)
+	}
+}
+
+// Cancel when the worker starts observing the context, without relying on a timer.
+type cancelOnScanContext struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (ctx cancelOnScanContext) Done() <-chan struct{} {
+	ctx.cancel()
+	return ctx.Context.Done()
+}
+
+func TestConcurrentInsertAndSearch(t *testing.T) {
+	c := newTestCollection(t)
+	if err := c.Insert("origin", []float32{0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	const goroutines, iterations = 4, 50
+	var group sync.WaitGroup
+	start := make(chan struct{})
+	for worker := range goroutines {
+		group.Go(func() {
+			<-start
+			for i := range iterations {
+				id := fmt.Sprintf("%d/%d", worker, i)
+				if err := c.Insert(id, []float32{float32(worker + 1), float32(i)}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+		group.Go(func() {
+			<-start
+			query := []float32{0, 0}
+			want := []Result{{ID: "origin", Distance: 0}}
+			for range iterations {
+				vec, found := c.Get("origin")
+				if !found || !slices.Equal(vec, query) {
+					t.Errorf("Get(origin): got %v, %t; want %v, true", vec, found, query)
+					return
+				}
+				got, err := c.Search(query, 1, L2)
+				if err != nil || !slices.Equal(got, want) {
+					t.Errorf("Search: got %v, %v; want %v", got, err, want)
+					return
+				}
+				got, err = c.SearchParallel(t.Context(), query, 1, 3, L2)
+				if err != nil || !slices.Equal(got, want) {
+					t.Errorf("SearchParallel: got %v, %v; want %v", got, err, want)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	group.Wait()
+
+	if got, want := c.Len(), 1+goroutines*iterations; got != want {
+		t.Errorf("Len() = %d; want %d", got, want)
+	}
+}
+
+--- [origin/main] dataset/load.go ---
+package dataset
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+
+	"github.com/gutsimoes/faro/core"
+)
+
+// maxLineSize fits very wide vectors; a 300-dimension GloVe line is about 3 KB.
+const maxLineSize = 1 << 20
+
+// LoadReport summarizes malformed vectors skipped while loading.
+type LoadReport struct {
+	SkippedLines      int    // Total malformed vector lines skipped.
+	FirstSkippedLine  int    // Line number of the first skipped vector.
+	FirstSkippedError string // Error for the first skipped vector.
+}
+
+// LoadOptions configures vector loading.
+type LoadOptions struct {
+	// Strict makes loading stop at the first malformed vector.
+	Strict bool
+}
+
+// Load reads word2vec, GloVe or fastText text vectors into a collection keyed by word.
+// A "count dim" header is optional; limit > 0 reads only the first limit valid vectors.
+// Malformed vectors are skipped and summarized in the returned report.
+func Load(r io.Reader, limit int) (*core.Collection, LoadReport, error) {
+	return LoadWithOptions(r, limit, LoadOptions{})
+}
+
+// LoadWithOptions reads vectors with the supplied options. In strict mode, the
+// first malformed vector aborts loading and no partial collection is returned.
+func LoadWithOptions(r io.Reader, limit int, options LoadOptions) (*core.Collection, LoadReport, error) {
+	var report LoadReport
+	if limit < 0 {
+		return nil, report, fmt.Errorf("limit must not be negative, got %d", limit)
+	}
+
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+
+	var c *core.Collection
+	dim := 0 // set by the header or the first vector
+	seenFirst := false
+	lineNum := 0
+	for scanner.Scan() {
+		lineNum++
+		line := scanner.Text()
+		if lineNum == 1 {
+			line = strings.TrimPrefix(line, "\ufeff")
+		}
+		fields := strings.FieldsFunc(line, isASCIISpace)
+		if len(fields) == 0 {
+			continue
+		}
+
+		if !seenFirst {
+			seenFirst = true
+			if headerDim, ok, err := parseHeader(fields); ok {
+				if err != nil {
+					return nil, report, fmt.Errorf("line %d: %w", lineNum, err)
+				}
+				dim = headerDim
+				continue
+			}
+		}
+
+		vectorDim := dim
+		if vectorDim == 0 {
+			vectorDim = len(fields) - 1
+		}
+		vec, err := parseVector(fields, vectorDim)
+		if err != nil {
+			lineErr := fmt.Errorf("line %d: %w", lineNum, err)
+			if options.Strict {
+				return nil, report, lineErr
+			}
+			report.skip(lineNum, lineErr)
+			continue
+		}
+		if c == nil {
+			if c, err = core.NewCollection(vectorDim); err != nil {
+				return nil, report, fmt.Errorf("line %d: %w", lineNum, err)
+			}
+			dim = vectorDim
+		}
+		if err := c.Insert(fields[0], vec); err != nil {
+			lineErr := fmt.Errorf("line %d: %w", lineNum, err)
+			if options.Strict {
+				return nil, report, lineErr
+			}
+			report.skip(lineNum, lineErr)
+			continue
+		}
+		if limit > 0 && c.Len() == limit {
+			break
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, report, fmt.Errorf("line %d: %w", lineNum+1, err)
+	}
+	if c == nil {
+		return nil, report, fmt.Errorf("no vectors found")
+	}
+	return c, report, nil
+}
+
+func (r *LoadReport) skip(line int, err error) {
+	r.SkippedLines++
+	if r.FirstSkippedLine == 0 {
+		r.FirstSkippedLine = line
+		r.FirstSkippedError = err.Error()
+	}
+}
+
+// parseHeader reports whether fields are a "count dim" header: exactly two integers.
+func parseHeader(fields []string) (dim int, ok bool, err error) {
+	if len(fields) != 2 {
+		return 0, false, nil
+	}
+	count, err1 := strconv.Atoi(fields[0])
+	dim, err2 := strconv.Atoi(fields[1])
+	if err1 != nil || err2 != nil || count < 0 || dim < 0 {
+		return 0, false, nil
+	}
+	if dim == 0 {
+		return 0, true, fmt.Errorf("header dimension must be greater than 0")
+	}
+	return dim, true, nil
+}
+
+// isASCIISpace splits like fastText; strings.Fields would split words containing U+00A0.
+func isASCIISpace(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\v', '\f', '\r', 0:
+		return true
+	}
+	return false
+}
+
+func parseVector(fields []string, dim int) ([]float32, error) {
+	values := fields[1:]
+	if len(values) == 0 {
+		return nil, fmt.Errorf("word %q has no values", fields[0])
+	}
+	if len(values) != dim {
+		return nil, fmt.Errorf("word %q: expected %d values, got %d", fields[0], dim, len(values))
+	}
+	vec := make([]float32, dim)
+	for i, s := range values {
+		v, err := strconv.ParseFloat(s, 32)
+		if err != nil {
+			return nil, fmt.Errorf("word %q: value %d: %w", fields[0], i+1, err)
+		}
+		vec[i] = float32(v)
+	}
+	return vec, nil
+}
+
+--- [origin/main] dataset/load_test.go ---
+package dataset
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestLoadValid(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		limit int
+		want  map[string][]float32
+	}{
+		{
+			name:  "with header",
+			input: "2 3\nking 0.1 0.2 0.3\nqueen -1 2.5 0\n",
+			want:  map[string][]float32{"king": {0.1, 0.2, 0.3}, "queen": {-1, 2.5, 0}},
+		},
+		{
+			name:  "without header",
+			input: "the 1 2\nof 3 4\nand 5 6\n",
+			want:  map[string][]float32{"the": {1, 2}, "of": {3, 4}, "and": {5, 6}},
+		},
+		{
+			name:  "BOM",
+			input: "\ufeff1 2\nword 7 8\n",
+			want:  map[string][]float32{"word": {7, 8}},
+		},
+		{
+			name:  "BOM without header",
+			input: "\ufeffword 7 8\n",
+			want:  map[string][]float32{"word": {7, 8}},
+		},
+		{
+			name:  "blank lines and CRLF",
+			input: "\r\n\n2 2\r\n\r\na 1 2\r\n   \nb 3 4\r\n\n",
+			want:  map[string][]float32{"a": {1, 2}, "b": {3, 4}},
+		},
+		{
+			// fastText words can contain a no-break space.
+			name:  "no-break space inside a word",
+			input: "a 1 2\nfoo┬ábar 3 4\n",
+			want:  map[string][]float32{"a": {1, 2}, "foo┬ábar": {3, 4}},
+		},
+		{
+			name:  "limit with header",
+			input: "3 2\na 1 2\nb 3 4\nc 5 6\n",
+			limit: 2,
+			want:  map[string][]float32{"a": {1, 2}, "b": {3, 4}},
+		},
+		{
+			name:  "limit without header",
+			input: "a 1 2\nb 3 4\nc 5 6\n",
+			limit: 1,
+			want:  map[string][]float32{"a": {1, 2}},
+		},
+		{
+			name:  "limit stops before a bad line",
+			input: "a 1 2\nb 3 4\nc oops\n",
+			limit: 2,
+			want:  map[string][]float32{"a": {1, 2}, "b": {3, 4}},
+		},
+		{
+			name:  "limit larger than file",
+			input: "a 1 2\n",
+			limit: 10,
+			want:  map[string][]float32{"a": {1, 2}},
+		},
+		{
+			name:  "header count is not enforced",
+			input: "100 2\na 1 2\n",
+			want:  map[string][]float32{"a": {1, 2}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, report, err := Load(strings.NewReader(tt.input), tt.limit)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if report.SkippedLines != 0 {
+				t.Errorf("SkippedLines = %d, want 0", report.SkippedLines)
+			}
+			if c.Len() != len(tt.want) {
+				t.Errorf("Len() = %d, want %d", c.Len(), len(tt.want))
+			}
+			for word, vec := range tt.want {
+				if c.Dim() != len(vec) {
+					t.Errorf("Dim() = %d, want %d", c.Dim(), len(vec))
+				}
+				got, found := c.Get(word)
+				if !found || !slices.Equal(got, vec) {
+					t.Errorf("Get(%q) = %v, %t; want %v, true", word, got, found, vec)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadErrors(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		limit    int
+		wantLine string // empty when the error is not tied to a line
+	}{
+		{"negative limit", "a 1 2\n", -1, ""},
+		{"empty input", "", 0, ""},
+		{"only blank lines", "\n  \n\r\n", 0, ""},
+		{"header only", "0 300\n", 0, ""},
+		{"header with dim 0", "5 0\na 1\n", 0, "line 1"},
+		{"wrong dimension vs header", "2 3\na 1 2 3\nb 1 2\n", 0, "line 3"},
+		{"wrong dimension vs first line", "a 1 2\n\nb 1 2 3\n", 0, "line 3"},
+		{"word without values", "a\n", 0, "line 1"},
+		{"non-numeric value", "a 1 2\nb 1 x\n", 0, "line 2"},
+		{"NaN", "2 2\na 1 2\nb NaN 0\n", 0, "line 3"},
+		{"Inf", "a 1 2\nb 0 +Inf\n", 0, "line 2"},
+		{"out of float32 range", "a 1 1e300\n", 0, "line 1"},
+		{"duplicate word", "a 1 2\nb 3 4\na 5 6\n", 0, "line 3"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _, err := LoadWithOptions(strings.NewReader(tt.input), tt.limit, LoadOptions{Strict: true})
+			if err == nil {
+				t.Fatalf("Load = %v, nil; want error", c)
+			}
+			if c != nil {
+				t.Errorf("Load returned a collection together with error %v", err)
+			}
+			if tt.wantLine != "" && !strings.Contains(err.Error(), tt.wantLine) {
+				t.Errorf("error %q does not mention %q", err, tt.wantLine)
+			}
+		})
+	}
+}
+
+func TestLoadSkipsMalformedVectors(t *testing.T) {
+	input := "bad nope\nvalid 1 2\na 3 4\nvalid 5 6\nwrong 7\nlast 8 9\n"
+	c, report, err := Load(strings.NewReader(input), 0)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if report.SkippedLines != 3 {
+		t.Errorf("SkippedLines = %d, want 3", report.SkippedLines)
+	}
+	if report.FirstSkippedLine != 1 {
+		t.Errorf("FirstSkippedLine = %d, want 1", report.FirstSkippedLine)
+	}
+	if !strings.Contains(report.FirstSkippedError, "invalid syntax") {
+		t.Errorf("FirstSkippedError = %q, want numeric parse error", report.FirstSkippedError)
+	}
+	if c.Len() != 3 {
+		t.Fatalf("Len() = %d, want 3", c.Len())
+	}
+	for word, want := range map[string][]float32{
+		"valid": {1, 2},
+		"a":     {3, 4},
+		"last":  {8, 9},
+	} {
+		got, found := c.Get(word)
+		if !found || !slices.Equal(got, want) {
+			t.Errorf("Get(%q) = %v, %t; want %v, true", word, got, found, want)
+		}
+	}
+}
+
+func TestLoadLongLine(t *testing.T) {
+	// ~120 KB, past bufio.Scanner's default 64 KB limit.
+	var b strings.Builder
+	b.WriteString("long")
+	const dim = 20000
+	for range dim {
+		b.WriteString(" 0.123")
+	}
+	c, _, err := Load(strings.NewReader(b.String()), 0)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Dim() != dim {
+		t.Errorf("Dim() = %d, want %d", c.Dim(), dim)
+	}
+}
+
+--- [origin/main] docs/datasets.md ---
+# Datasets
+
+Faro can load pre-trained word vectors for testing search on real data. **These files are not committed.** Put them in `data/`, which is listed in `.gitignore`.
+
+Load a file with `dataset.Load(r io.Reader, limit int) (*core.Collection, dataset.LoadReport, error)`. Each word becomes a vector ID in the collection. If `limit` is greater than 0, Load stops after inserting `limit` valid vectors. The header, blank lines and skipped vectors don't count toward the limit; lines after the limit is reached are never read. A `limit` of 0 reads the whole file.
+
+```go
+f, err := os.Open("data/cc.pt.300.100k.vec")
+if err != nil { /* ... */ }
+defer f.Close()
+c, report, err := dataset.Load(bufio.NewReader(f), 100_000)
+if err != nil { /* ... */ }
+if report.SkippedLines > 0 {
+    log.Printf("skipped %d vector lines; first: line %d: %s",
+        report.SkippedLines, report.FirstSkippedLine, report.FirstSkippedError)
+}
+```
+
+## Expected format
+
+Plain text in the word2vec, GloVe and fastText text format:
+
+- One word per line, followed by its values, separated by ASCII whitespace (space, tab, `\r` and similar). A no-break space (U+00A0) is part of the word, as in fastText.
+- An optional `count dim` header on the first non-blank line, made of exactly two non-negative integers. The dimension comes from the header if there is one, otherwise from the first valid vector. The header's count is not checked or used.
+- Blank lines, CRLF line endings and a UTF-8 BOM are accepted.
+
+By default, malformed vector lines are skipped. This includes:
+
+- a word with no values, or a different number of values from the header or first valid vector
+- a value that is not a number, is NaN or ┬▒Inf, or is out of float32 range
+- a word that appears more than once
+
+`LoadReport` gives the total number of skipped lines and the line number and error for the first one. It does not retain every skipped error. Use `dataset.LoadWithOptions(r, limit, dataset.LoadOptions{Strict: true})` to stop at the first malformed vector; strict mode returns no partial collection.
+
+The following remain fatal in either mode: a negative `limit`, an invalid header dimension, a line longer than 1 MB, a reader error, or a file with no valid vectors.
+
+## Sources
+
+### fastText Common Crawl, Portuguese (`cc.pt.300`)
+
+- File: https://dl.fbaipublicfiles.com/fasttext/vectors-crawl/cc.pt.300.vec.gz (1,271,093,660 bytes gzipped, about 1.27 GB)
+- Page: https://fasttext.cc/docs/en/crawl-vectors.html
+- License: [Creative Commons Attribution-Share-Alike 3.0](https://creativecommons.org/licenses/by-sa/3.0/) (CC BY-SA 3.0)
+- Cite: E. Grave, P. Bojanowski, P. Gupta, A. Joulin, T. Mikolov, *Learning Word Vectors for 157 Languages*, LREC 2018.
+- Contents: 2,000,000 words with 300 dimensions (header `2000000 300`), sorted by frequency. Words are case-sensitive, so for example `brasil` and `Brasil` are separate entries.
+
+The link, size, license and citation were checked against the page and server on 2026-12-01.
+
+### NILC embeddings (Portuguese)
+
+- Page: http://nilc.icmc.usp.br/embeddings
+- License: CC BY 4.0. Attribution is required.
+- Cite: N. Hartmann et al., *Portuguese Word Embeddings: Evaluating on Word Analogies and Natural Language Tasks*, 2017.
+
+Not verified: the page could not be reached when this was written. The link and license come from issue #6 and have not been checked again.
+
+### GloVe (English only)
+
+- Page: https://nlp.stanford.edu/projects/glove/
+- License: Public Domain Dedication and License (PDDL)
+- GloVe's pre-trained vectors are English only, so they can't be used for Portuguese.
+
+Not verified: the page could not be reached when this was written. The link and license come from issue #6 and have not been checked again.
+
+## Getting a sample
+
+You don't need the whole 1.27 GB file to try Faro. This command streams the file and keeps the header plus the 100,000 most frequent words:
+
+```sh
+mkdir -p data
+curl -L https://dl.fbaipublicfiles.com/fasttext/vectors-crawl/cc.pt.300.vec.gz \
+  | gunzip | head -n 100001 > data/cc.pt.300.100k.vec
+```
+
+When `head` has enough lines it exits, which stops the download. `curl` and `gunzip` then print a broken-pipe error (`curl: (56) Failure writing output to destination`). This is expected. The result is about 226 MB.
+
+## Loading results
+
+Historical baseline: `data/cc.pt.300.100k.vec` was loaded with the then-strict `dataset.Load` on an Apple M2 running macOS. Peak RSS is the "maximum resident set size" reported by `/usr/bin/time -l`. Load time was measured around the `Load` call only. These measurements predate the lenient default described above and have not been rerun since that change.
+
+| limit | Error | Len | Dim | Load time | Peak RSS |
+|---:|---|---:|---:|---:|---:|
+| 1,000 | none | 1,000 | 300 | 37 ms | 15 MB |
+| 20,000 | none | 20,000 | 300 | 0.68 s | 154 MB |
+| 100,000 | none | 100,000 | 300 | 2.25 s | 692 MB |
+
+Data checks on the first 100,000 vector lines: each has 301 columns (the word plus 300 values), there are no duplicate words, and every value is a valid decimal number. There are no tabs, CR characters or no-break spaces.
+
+### Sanity check
+
+Cosine nearest neighbors (`core.CosineDistance`, k = 10) from the 100,000-word collection. In each case the first result is the word itself at distance 0.
+
+| gato | distance | carro | distance |
+|---|---:|---|---:|
+| gato | 0.0000 | carro | 0.0000 |
+| gatinho | 0.1815 | autom├│vel | 0.2117 |
+| c├úo | 0.2097 | ve├¡culo | 0.2712 |
+| cachorro | 0.2312 | carr├úo | 0.3281 |
+| felino | 0.2614 | carros | 0.3532 |
+| c├úozinho | 0.2644 | Carro | 0.3629 |
+| cachorrinho | 0.2953 | veiculo | 0.3663 |
+| bichinho | 0.3310 | motorista | 0.3777 |
+| Gato | 0.3322 | jipe | 0.3785 |
+| bichano | 0.3384 | moto | 0.4008 |
+
+`core.L2` gives similar lists, but they lean more toward words with the same form, such as diminutives and plurals, because the vectors aren't normalized.
+
+## Known limitations
+
+- **Memory:** peak memory is about 6├ù the raw vector data. 100,000 ├ù 300 float32 values is about 114 MB, but the peak was 692 MB. Load doesn't use the header's count to reserve space, so `Collection.Insert` in `core/collection.go` grows its arrays with `append` as words are added. Every line also creates temporary strings.
+- **Skip details:** lenient loading reports the total skipped-line count and only the first skipped line's details; it does not retain diagnostics for every skipped line. Use strict mode when any malformed vector should reject the entire load.
+- **Rest of the file unchecked:** only the first 100,000 of the 2,000,000 fastText words have been loaded and checked.
+
+## Development log
+
+### 2026-12-01: Real-data test and loader policy
+
+The initial test loaded the first 100,000 fastText Portuguese vectors without errors. No malformed rows or duplicate words were found in that sample, so the test itself did not require a lenient mode. At the time, however, one bad vector later in a large file would have caused `Load` to return an error and discard access to every vector already read.
+
+That fail-fast behavior was changed because losing an otherwise useful large collection over one malformed vector was not a good default. `dataset.Load` now skips malformed vector lines and reports how many it skipped; strict loading remains available through `LoadWithOptions(..., LoadOptions{Strict: true})`. The historical measurements and neighbor checks above describe the original test, not a fresh benchmark of the updated loader.
+
+--- [origin/main] go.mod ---
+module github.com/gutsimoes/faro
+
+go 1.27.1
+
+--- [origin/main] hnsw/hnsw.go ---
+// Package hnsw implements an HNSW graph for approximate nearest neighbor search.
+package hnsw
+
+import (
+	"cmp"
+	"container/heap"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/gutsimoes/faro/core"
+)
+
+// Config holds the index parameters.
+type Config struct {
+	M              int    // links per node; layer 0 keeps up to 2*M
+	EfConstruction int    // candidates kept while inserting
+	EfSearch       int    // candidates kept while searching
+	Seed           uint64 // seeds the level of each node
+}
+
+// DefaultConfig returns M=16, EfConstruction=200, EfSearch=64 and Seed=1.
+func DefaultConfig() Config {
+	return Config{M: 16, EfConstruction: 200, EfSearch: 64, Seed: 1}
+}
+
+// Index is an HNSW graph. Searches can run concurrently; Insert locks the whole index.
+type Index struct {
+	mu     sync.RWMutex
+	dim    int
+	metric core.Metric
+	cfg    Config
+	ml     float64
+	rng    *rand.PCG
+	data   []float32
+	ids    []string
+	pos    map[string]int32
+	links  [][][]int32 // links[node][layer]
+	entry  int32
+	top    int // layer of entry, -1 while empty
+}
+
+type candidate struct {
+	node int32
+	dist float32
+}
+
+// New returns an empty index for vectors of length dim.
+func New(dim int, metric core.Metric, cfg Config) (*Index, error) {
+	if dim <= 0 {
+		return nil, fmt.Errorf("dimension must be greater than 0, got %d", dim)
+	}
+	if metric == nil {
+		return nil, fmt.Errorf("metric cannot be nil")
+	}
+	if cfg.M < 2 {
+		return nil, fmt.Errorf("M must be at least 2, got %d", cfg.M)
+	}
+	if cfg.EfConstruction <= 0 {
+		return nil, fmt.Errorf("efConstruction must be greater than 0, got %d", cfg.EfConstruction)
+	}
+	if cfg.EfSearch <= 0 {
+		return nil, fmt.Errorf("efSearch must be greater than 0, got %d", cfg.EfSearch)
+	}
+	return &Index{
+		dim:    dim,
+		metric: metric,
+		cfg:    cfg,
+		ml:     1 / math.Log(float64(cfg.M)),
+		rng:    rand.NewPCG(cfg.Seed, 0),
+		pos:    make(map[string]int32),
+		top:    -1,
+	}, nil
+}
+
+// Len returns the number of vectors in the index.
+func (ix *Index) Len() int {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return len(ix.ids)
+}
+
+// SetEfSearch changes how many candidates later searches keep.
+func (ix *Index) SetEfSearch(ef int) error {
+	if ef <= 0 {
+		return fmt.Errorf("efSearch must be greater than 0, got %d", ef)
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.cfg.EfSearch = ef
+	return nil
+}
+
+// Insert adds a copy of vec under id. It rejects the same input as core.Collection.Insert.
+func (ix *Index) Insert(id string, vec []float32) error {
+	if id == "" {
+		return fmt.Errorf("id cannot be blank")
+	}
+	if err := ix.validate(vec); err != nil {
+		return err
+	}
+
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+
+	if _, exists := ix.pos[id]; exists {
+		return fmt.Errorf("id %q already exists", id)
+	}
+	node := int32(len(ix.ids))
+	ix.pos[id] = node
+	ix.ids = append(ix.ids, id)
+	ix.data = append(ix.data, vec...)
+	q := ix.vector(node)
+
+	level := ix.randomLevel()
+	ix.links = append(ix.links, make([][]int32, level+1))
+	if ix.top < 0 {
+		ix.entry, ix.top = node, level
+		return nil
+	}
+
+	ep := ix.entry
+	for l := ix.top; l > level; l-- {
+		ep = ix.greedy(q, ep, l)
+	}
+	for l := min(level, ix.top); l >= 0; l-- {
+		found := ix.searchLayer(q, ep, ix.cfg.EfConstruction, l)
+		neighbors := make([]int32, 0, ix.cfg.M)
+		for _, c := range found[:min(ix.cfg.M, len(found))] {
+			neighbors = append(neighbors, c.node)
+			ix.connect(c.node, node, l)
+		}
+		ix.links[node][l] = neighbors
+		ep = found[0].node
+	}
+	if level > ix.top {
+		ix.entry, ix.top = node, level
+	}
+	return nil
+}
+
+// Search returns up to k approximate nearest neighbors of query, ordered like core.Collection.Search.
+func (ix *Index) Search(query []float32, k int) ([]core.Result, error) {
+	if k <= 0 {
+		return nil, fmt.Errorf("k must be greater than 0, got %d", k)
+	}
+	if err := ix.validate(query); err != nil {
+		return nil, err
+	}
+
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.search(query, k), nil
+}
+
+// SearchByID returns up to k approximate neighbors of the vector stored under id, excluding id itself.
+func (ix *Index) SearchByID(id string, k int) ([]core.Result, error) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+
+	node, exists := ix.pos[id]
+	if !exists {
+		return nil, fmt.Errorf("id %q not found", id)
+	}
+	if k <= 0 {
+		return nil, fmt.Errorf("k must be greater than 0, got %d", k)
+	}
+	// One extra result, since the item itself is usually the first.
+	results := ix.search(ix.vector(node), k+1)
+	results = slices.DeleteFunc(results, func(r core.Result) bool { return r.ID == id })
+	return results[:min(k, len(results))], nil
+}
+
+// search needs the caller to hold at least the read lock.
+func (ix *Index) search(query []float32, k int) []core.Result {
+	if ix.top < 0 {
+		return []core.Result{}
+	}
+	ep := ix.entry
+	for l := ix.top; l > 0; l-- {
+		ep = ix.greedy(query, ep, l)
+	}
+	found := ix.searchLayer(query, ep, max(ix.cfg.EfSearch, k), 0)
+
+	results := make([]core.Result, len(found))
+	for i, c := range found {
+		results[i] = core.Result{ID: ix.ids[c.node], Distance: c.dist}
+	}
+	slices.SortFunc(results, func(a, b core.Result) int {
+		return cmp.Or(cmp.Compare(a.Distance, b.Distance), strings.Compare(a.ID, b.ID))
+	})
+	return results[:min(k, len(results))]
+}
+
+func (ix *Index) vector(node int32) []float32 {
+	i := int(node) * ix.dim
+	return ix.data[i : i+ix.dim]
+}
+
+// randomLevel draws floor(-ln(u) * ml), so each layer has about 1/M of the nodes below it.
+func (ix *Index) randomLevel() int {
+	u := 1 - float64(ix.rng.Uint64()>>11)/(1<<53) // in (0, 1], so the log is finite
+	return int(-math.Log(u) * ix.ml)
+}
+
+func (ix *Index) maxLinks(layer int) int {
+	if layer == 0 {
+		return 2 * ix.cfg.M
+	}
+	return ix.cfg.M
+}
+
+// greedy walks layer to the closest node it can reach from ep.
+func (ix *Index) greedy(q []float32, ep int32, layer int) int32 {
+	best, bestDist := ep, ix.metric(q, ix.vector(ep))
+	for changed := true; changed; {
+		changed = false
+		for _, n := range ix.links[best][layer] {
+			if d := ix.metric(q, ix.vector(n)); d < bestDist {
+				best, bestDist, changed = n, d, true
+			}
+		}
+	}
+	return best
+}
+
+// searchLayer returns up to ef nodes of layer close to q, nearest first.
+func (ix *Index) searchLayer(q []float32, ep int32, ef, layer int) []candidate {
+	start := candidate{ep, ix.metric(q, ix.vector(ep))}
+	visited := map[int32]bool{ep: true}
+	candidates := &queue{items: []candidate{start}}
+	found := &queue{items: []candidate{start}, far: true}
+
+	for candidates.Len() > 0 {
+		c := heap.Pop(candidates).(candidate)
+		if c.dist > found.items[0].dist {
+			break // everything left is farther than the worst result
+		}
+		for _, n := range ix.links[c.node][layer] {
+			if visited[n] {
+				continue
+			}
+			visited[n] = true
+			d := ix.metric(q, ix.vector(n))
+			if found.Len() < ef || d < found.items[0].dist {
+				heap.Push(candidates, candidate{n, d})
+				heap.Push(found, candidate{n, d})
+				if found.Len() > ef {
+					heap.Pop(found)
+				}
+			}
+		}
+	}
+	slices.SortFunc(found.items, byDistance)
+	return found.items
+}
+
+// connect adds a link from -> to on layer, dropping the farthest links when from has too many.
+func (ix *Index) connect(from, to int32, layer int) {
+	links := append(ix.links[from][layer], to)
+	if len(links) > ix.maxLinks(layer) {
+		q := ix.vector(from)
+		byDist := make([]candidate, len(links))
+		for i, n := range links {
+			byDist[i] = candidate{n, ix.metric(q, ix.vector(n))}
+		}
+		slices.SortFunc(byDist, byDistance)
+		links = links[:0]
+		for _, c := range byDist[:ix.maxLinks(layer)] {
+			links = append(links, c.node)
+		}
+	}
+	ix.links[from][layer] = links
+}
+
+func byDistance(a, b candidate) int {
+	return cmp.Or(cmp.Compare(a.dist, b.dist), cmp.Compare(a.node, b.node))
+}
+
+func (ix *Index) validate(vec []float32) error {
+	if len(vec) != ix.dim {
+		return fmt.Errorf("expected %d dimensions, got %d", ix.dim, len(vec))
+	}
+	for _, v := range vec {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("values must be finite")
+		}
+	}
+	return nil
+}
+
+// queue is a heap of candidates with the nearest on top, or the farthest if far is set.
+type queue struct {
+	items []candidate
+	far   bool
+}
+
+func (q *queue) Len() int { return len(q.items) }
+
+func (q *queue) Less(i, j int) bool {
+	if q.far {
+		return q.items[i].dist > q.items[j].dist
+	}
+	return q.items[i].dist < q.items[j].dist
+}
+
+func (q *queue) Swap(i, j int) { q.items[i], q.items[j] = q.items[j], q.items[i] }
+
+func (q *queue) Push(x any) { q.items = append(q.items, x.(candidate)) }
+
+func (q *queue) Pop() any {
+	last := q.items[len(q.items)-1]
+	q.items = q.items[:len(q.items)-1]
+	return last
+}
+
+--- [origin/main] hnsw/hnsw_test.go ---
+package hnsw
+
+import (
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/gutsimoes/faro/core"
+)
+
+func newTestIndex(t *testing.T) *Index {
+	t.Helper()
+	ix, err := New(2, core.L2, DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ix
+}
+
+func randomVectors(n, dim int, seed uint64) [][]float32 {
+	rng := rand.New(rand.NewPCG(seed, 0))
+	vecs := make([][]float32, n)
+	for i := range vecs {
+		vecs[i] = make([]float32, dim)
+		for j := range vecs[i] {
+			vecs[i][j] = rng.Float32()*2 - 1
+		}
+	}
+	return vecs
+}
+
+// build inserts vecs into a new index and into a collection used as ground truth.
+func build(t *testing.T, vecs [][]float32, metric core.Metric, cfg Config) (*Index, *core.Collection) {
+	t.Helper()
+	ix, err := New(len(vecs[0]), metric, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := core.NewCollection(len(vecs[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, vec := range vecs {
+		id := fmt.Sprint(i)
+		if err := ix.Insert(id, vec); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Insert(id, vec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ix, c
+}
+
+// recall returns the fraction of want that also appears in got.
+func recall(got, want []core.Result) float64 {
+	found := 0
+	for _, w := range want {
+		if slices.ContainsFunc(got, func(r core.Result) bool { return r.ID == w.ID }) {
+			found++
+		}
+	}
+	return float64(found) / float64(len(want))
+}
+
+func TestNewRejectsBadConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		dim    int
+		metric core.Metric
+		change func(*Config)
+	}{
+		{"dim 0", 0, core.L2, func(*Config) {}},
+		{"nil metric", 2, nil, func(*Config) {}},
+		{"M 1", 2, core.L2, func(c *Config) { c.M = 1 }},
+		{"efConstruction 0", 2, core.L2, func(c *Config) { c.EfConstruction = 0 }},
+		{"efSearch 0", 2, core.L2, func(c *Config) { c.EfSearch = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tc.change(&cfg)
+			if ix, err := New(tc.dim, tc.metric, cfg); err == nil || ix != nil {
+				t.Errorf("got %v, %v; want nil and an error", ix, err)
+			}
+		})
+	}
+}
+
+func TestInsertRejectsInvalidInput(t *testing.T) {
+	ix := newTestIndex(t)
+	if err := ix.Insert("a", []float32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		id   string
+		vec  []float32
+	}{
+		{"blank id", "", []float32{1, 2}},
+		{"duplicate id", "a", []float32{3, 4}},
+		{"wrong dimension", "b", []float32{1, 2, 3}},
+		{"NaN", "b", []float32{float32(math.NaN()), 0}},
+		{"infinity", "b", []float32{float32(math.Inf(1)), 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ix.Insert(tc.id, tc.vec); err == nil {
+				t.Error("want an error")
+			}
+		})
+	}
+	if ix.Len() != 1 {
+		t.Errorf("Len() = %d after rejected inserts, want 1", ix.Len())
+	}
+}
+
+func TestSearchEdgeCases(t *testing.T) {
+	ix := newTestIndex(t)
+	got, err := ix.Search([]float32{0, 0}, 5)
+	if err != nil || len(got) != 0 {
+		t.Errorf("empty index: got %v, %v; want no results and no error", got, err)
+	}
+
+	for i, vec := range [][]float32{{1, 1}, {2, 2}, {0, 1}} {
+		if err := ix.Insert(fmt.Sprint(i), vec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err = ix.Search([]float32{0, 0}, 10)
+	want := []core.Result{{ID: "2", Distance: 1}, {ID: "0", Distance: core.L2([]float32{0, 0}, []float32{1, 1})}, {ID: "1", Distance: core.L2([]float32{0, 0}, []float32{2, 2})}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("k larger than Len: got %v, %v; want %v", got, err, want)
+	}
+
+	if _, err := ix.Search([]float32{0, 0}, 0); err == nil {
+		t.Error("k=0: want error")
+	}
+	if _, err := ix.Search([]float32{0, 0, 0}, 1); err == nil {
+		t.Error("wrong query dimension: want error")
+	}
+	if err := ix.SetEfSearch(0); err == nil {
+		t.Error("SetEfSearch(0): want error")
+	}
+}
+
+func TestSearchRecall(t *testing.T) {
+	const k = 10
+	vecs := randomVectors(2000, 16, 1)
+	queries := randomVectors(100, 16, 2)
+	for _, tc := range []struct {
+		name   string
+		metric core.Metric
+	}{
+		{"L2", core.L2},
+		{"cosine", core.CosineDistance},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ix, c := build(t, vecs, tc.metric, DefaultConfig())
+			var total float64
+			for _, q := range queries {
+				want, err := c.Search(q, k, tc.metric)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := ix.Search(q, k)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(got) != k {
+					t.Fatalf("got %d results, want %d", len(got), k)
+				}
+				total += recall(got, want)
+			}
+			t.Logf("recall@%d = %.3f", k, total/float64(len(queries)))
+			if r := total / float64(len(queries)); r < 0.95 {
+				t.Errorf("recall@%d = %.3f, want at least 0.95", k, r)
+			}
+		})
+	}
+}
+
+func TestSearchByIDExcludesItself(t *testing.T) {
+	vecs := randomVectors(300, 8, 6)
+	vecs = append(vecs, slices.Clone(vecs[0])) // "300" ties with "0" and sorts after it
+	ix, c := build(t, vecs, core.L2, DefaultConfig())
+
+	for _, id := range []string{"0", "300", "42"} {
+		want, err := c.SearchByID(id, 5, core.L2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ix.SearchByID(id, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("SearchByID(%s) = %v, want %v", id, got, want)
+		}
+	}
+
+	if _, err := ix.SearchByID("missing", 5); err == nil {
+		t.Error("unknown id: want error")
+	}
+	if _, err := ix.SearchByID("0", 0); err == nil {
+		t.Error("k=0: want error")
+	}
+}
+
+func TestSearchIsDeterministic(t *testing.T) {
+	vecs := randomVectors(500, 8, 3)
+	queries := randomVectors(20, 8, 4)
+	cfg := DefaultConfig()
+	cfg.M, cfg.EfConstruction, cfg.EfSearch = 4, 16, 8 // a small graph, so results depend on the levels
+
+	a, _ := build(t, vecs, core.L2, cfg)
+	b, _ := build(t, vecs, core.L2, cfg)
+	for _, q := range queries {
+		gotA, err := a.Search(q, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotB, err := b.Search(q, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(gotA, gotB) {
+			t.Fatalf("same seed gave %v and %v", gotA, gotB)
+		}
+	}
+}
+
+// The recall test passes even with some broken graphs, so check the structure too.
+func TestGraphInvariants(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.M = 4
+	ix, _ := build(t, randomVectors(2000, 8, 7), core.L2, cfg)
+
+	if ix.top == 0 {
+		t.Error("every node is on layer 0")
+	}
+	perLayer := make([]int, ix.top+1)
+	overM := false
+	for n, layers := range ix.links {
+		for l, links := range layers {
+			perLayer[l]++
+			if len(links) > ix.maxLinks(l) {
+				t.Fatalf("node %d has %d links on layer %d, want at most %d", n, len(links), l, ix.maxLinks(l))
+			}
+			overM = overM || (l == 0 && len(links) > cfg.M)
+			for _, m := range links {
+				if int(m) == n || len(ix.links[m]) <= l {
+					t.Fatalf("node %d links to %d on layer %d, which is itself or not on that layer", n, m, l)
+				}
+			}
+		}
+	}
+	if !overM {
+		t.Errorf("no node has more than M links on layer 0, want up to 2*M")
+	}
+	if perLayer[1] >= perLayer[0]/2 {
+		t.Errorf("layer 1 has %d nodes and layer 0 has %d, want about 1/M as many", perLayer[1], perLayer[0])
+	}
+}
+
+func TestConnectDropsFarthestLink(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.M = 2
+	ix, err := New(1, core.L2, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, x := range []float32{0, 10, 20, 30, 40, 1} {
+		if err := ix.Insert(fmt.Sprint(i), []float32{x}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ix.links[0][0] = []int32{1, 2, 3, 4} // full: layer 0 keeps 2*M links
+	ix.connect(0, 5, 0)
+	if want := []int32{5, 1, 2, 3}; !slices.Equal(ix.links[0][0], want) {
+		t.Errorf("links of node 0 = %v, want %v", ix.links[0][0], want)
+	}
+}
+
+func TestConcurrentInsertAndSearch(t *testing.T) {
+	vecs := randomVectors(400, 4, 5)
+	ix, _ := build(t, vecs[:200], core.L2, DefaultConfig())
+
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			for i := 200 + w; i < len(vecs); i += 4 {
+				if err := ix.Insert(fmt.Sprint(i), vecs[i]); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+		wg.Go(func() {
+			for i, q := range vecs[:50] {
+				if _, err := ix.Search(q, 5); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := ix.SearchByID(fmt.Sprint(i), 5); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := ix.SetEfSearch(8 + i%3*32); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if ix.Len() != len(vecs) {
+		t.Errorf("Len() = %d, want %d", ix.Len(), len(vecs))
+	}
+}
+
+--- [origin/main] hnsw/wordvec_bench_test.go ---
+package hnsw
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/gutsimoes/faro/core"
+	"github.com/gutsimoes/faro/dataset"
+)
+
+// BenchmarkWordVectors compares exact and HNSW search on data/vectors.txt (see the README).
+func BenchmarkWordVectors(b *testing.B) {
+	const k = 10
+	f, err := os.Open("../data/vectors.txt")
+	if err != nil {
+		b.Skip("data/vectors.txt not found:", err)
+	}
+	c, _, err := dataset.Load(f, 0)
+	f.Close()
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	start := time.Now()
+	ix, err := New(c.Dim(), core.CosineDistance, DefaultConfig())
+	if err != nil {
+		b.Fatal(err)
+	}
+	ids := c.IDs()
+	for _, id := range ids {
+		vec, _ := c.Get(id)
+		if err := ix.Insert(id, vec); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.Logf("built an index of %d vectors in %v", ix.Len(), time.Since(start).Round(time.Millisecond))
+
+	rng := rand.New(rand.NewPCG(1, 0))
+	words := make([]string, 1000)
+	exact := make([][]core.Result, len(words))
+	for i := range words {
+		words[i] = ids[rng.IntN(len(ids))]
+		if exact[i], err = c.SearchByID(words[i], k, core.CosineDistance); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.Run("exact", func(b *testing.B) {
+		i := 0
+		for b.Loop() {
+			if _, err := c.SearchByID(words[i%len(words)], k, core.CosineDistance); err != nil {
+				b.Fatal(err)
+			}
+			i++
+		}
+	})
+	for _, ef := range []int{16, 64, 256} {
+		b.Run(fmt.Sprintf("hnsw/ef=%d", ef), func(b *testing.B) {
+			if err := ix.SetEfSearch(ef); err != nil {
+				b.Fatal(err)
+			}
+			var total float64
+			i := 0
+			for b.Loop() {
+				got, err := ix.SearchByID(words[i%len(words)], k)
+				if err != nil {
+					b.Fatal(err)
+				}
+				total += recall(got, exact[i%len(words)])
+				i++
+			}
+			b.ReportMetric(total/float64(i), "recall@10")
+		})
+	}
+}
+
+--- [origin/main] server/server.go ---
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+)
+
+func NewHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", handleHealth)
+	return mux
+}
+
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+--- [origin/main] server/server_test.go ---
+package server
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestHealth(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+
+	NewHandler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+}
+
+--- [origin/main] word2vec/corpus.go ---
+// Package word2vec trains skip-gram word vectors and writes them as text.
+package word2vec
+
+import (
+	"bufio"
+	"cmp"
+	"fmt"
+	"io"
+	"slices"
+	"unicode"
+	"unicode/utf8"
+)
+
+// maxSentence is shorter than word2vec.c's 1000 because shards are whole sentences.
+const maxSentence = 100
+
+// Corpus is tokenized text ready for training.
+type Corpus struct {
+	Words  []string // vocabulary, most frequent first
+	Counts []int64  // occurrences of each word
+
+	tokens       []int32 // vocabulary index of each kept token
+	sentenceEnds []int   // end of each sentence in tokens
+}
+
+// Tokens returns the number of tokens kept for training.
+func (c *Corpus) Tokens() int {
+	return len(c.tokens)
+}
+
+// ReadCorpus splits text into lowercase words and keeps those seen at least minCount times.
+func ReadCorpus(r io.Reader, minCount int) (*Corpus, error) {
+	if minCount < 1 {
+		return nil, fmt.Errorf("minCount must be at least 1, got %d", minCount)
+	}
+
+	// Read rune by rune: text8 is a single 100 MB line.
+	const lineBreak = -1
+	var (
+		reader = bufio.NewReader(r)
+		ids    = make(map[string]int32)
+		words  []string
+		counts []int64
+		stream []int32
+		word   []byte
+	)
+	endWord := func() {
+		if len(word) == 0 {
+			return
+		}
+		id, ok := ids[string(word)]
+		if !ok {
+			id = int32(len(words))
+			ids[string(word)] = id
+			words = append(words, string(word))
+			counts = append(counts, 0)
+		}
+		counts[id]++
+		stream = append(stream, id)
+		word = word[:0]
+	}
+	for {
+		ch, _, err := reader.ReadRune()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading corpus: %w", err)
+		}
+		if unicode.IsLetter(ch) || unicode.IsDigit(ch) {
+			word = utf8.AppendRune(word, unicode.ToLower(ch))
+			continue
+		}
+		endWord()
+		if ch == '\n' {
+			stream = append(stream, lineBreak)
+		}
+	}
+	endWord()
+
+	var vocab []int32
+	for id, count := range counts {
+		if count >= int64(minCount) {
+			vocab = append(vocab, int32(id))
+		}
+	}
+	if len(vocab) == 0 {
+		return nil, fmt.Errorf("no word occurs at least %d times", minCount)
+	}
+	// Break ties by word so the order never depends on map iteration.
+	slices.SortFunc(vocab, func(a, b int32) int {
+		if c := cmp.Compare(counts[b], counts[a]); c != 0 {
+			return c
+		}
+		return cmp.Compare(words[a], words[b])
+	})
+
+	corpus := &Corpus{Words: make([]string, len(vocab)), Counts: make([]int64, len(vocab))}
+	index := make([]int32, len(words))
+	for i := range index {
+		index[i] = -1
+	}
+	for i, id := range vocab {
+		corpus.Words[i] = words[id]
+		corpus.Counts[i] = counts[id]
+		index[id] = int32(i)
+	}
+
+	// Rare words are dropped before windowing, as in word2vec.c.
+	start := 0
+	endSentence := func() {
+		if len(corpus.tokens) > start {
+			corpus.sentenceEnds = append(corpus.sentenceEnds, len(corpus.tokens))
+			start = len(corpus.tokens)
+		}
+	}
+	for _, id := range stream {
+		if id == lineBreak {
+			endSentence()
+			continue
+		}
+		if index[id] < 0 {
+			continue
+		}
+		corpus.tokens = append(corpus.tokens, index[id])
+		if len(corpus.tokens)-start == maxSentence {
+			endSentence()
+		}
+	}
+	endSentence()
+	return corpus, nil
+}
+
+--- [origin/main] word2vec/corpus_test.go ---
+package word2vec
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestReadCorpusVocabulary(t *testing.T) {
+	corpus, err := ReadCorpus(strings.NewReader("b a b c b a\nc d"), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Equal counts are ordered by word.
+	if want := []string{"b", "a", "c"}; !slices.Equal(corpus.Words, want) {
+		t.Errorf("Words = %v, want %v", corpus.Words, want)
+	}
+	if want := []int64{3, 2, 2}; !slices.Equal(corpus.Counts, want) {
+		t.Errorf("Counts = %v, want %v", corpus.Counts, want)
+	}
+	if got, want := corpus.sentenceWords(), [][]string{{"b", "a", "b", "c", "b", "a"}, {"c"}}; !equalSentences(got, want) {
+		t.Errorf("sentences = %v, want %v", got, want)
+	}
+}
+
+func TestReadCorpusTokenization(t *testing.T) {
+	corpus, err := ReadCorpus(strings.NewReader("Ol├í, MUNDO! it's 2026\r\n\n  ol├í-mundo"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{{"ol├í", "mundo", "it", "s", "2026"}, {"ol├í", "mundo"}}
+	if got := corpus.sentenceWords(); !equalSentences(got, want) {
+		t.Errorf("sentences = %v, want %v", got, want)
+	}
+}
+
+func TestReadCorpusSplitsLongSentences(t *testing.T) {
+	text := strings.Repeat("w ", maxSentence+5)
+	corpus, err := ReadCorpus(strings.NewReader(text), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := corpus.sentenceWords()
+	if len(got) != 2 || len(got[0]) != maxSentence || len(got[1]) != 5 {
+		t.Errorf("got %d sentences, want lengths %d and 5", len(got), maxSentence)
+	}
+}
+
+func TestReadCorpusRejectsInvalidInput(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		text     string
+		minCount int
+	}{
+		{"minCount 0", "a b", 0},
+		{"empty", "", 1},
+		{"only punctuation", " ,.;\n", 1},
+		{"nothing frequent enough", "a b c", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if corpus, err := ReadCorpus(strings.NewReader(tc.text), tc.minCount); err == nil {
+				t.Errorf("got %v, want an error", corpus.Words)
+			}
+		})
+	}
+}
+
+// sentenceWords returns the corpus as words, for readable failures.
+func (c *Corpus) sentenceWords() [][]string {
+	var sentences [][]string
+	start := 0
+	for _, end := range c.sentenceEnds {
+		var words []string
+		for _, id := range c.tokens[start:end] {
+			words = append(words, c.Words[id])
+		}
+		sentences = append(sentences, words)
+		start = end
+	}
+	return sentences
+}
+
+func equalSentences(a, b [][]string) bool {
+	return slices.EqualFunc(a, b, slices.Equal)
+}
+
+--- [origin/main] word2vec/train.go ---
+package word2vec
+
+import (
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+)
+
+// Config holds the training parameters.
+type Config struct {
+	Dim      int     // vector length
+	Window   int     // max distance to a context word
+	Negative int     // negative samples per context word
+	Sample   float64 // subsampling threshold; 0 disables it
+	Alpha    float64 // starting learning rate
+	Epochs   int     // passes over the corpus
+	Workers  int     // goroutines; the result does not depend on it
+	Seed     uint64  // same seed, same vectors
+
+	// Tests shrink these to get many rounds from a small corpus.
+	shardTokens int
+	roundShards int
+}
+
+// DefaultConfig returns the word2vec.c defaults for skip-gram with negative sampling.
+func DefaultConfig() Config {
+	return Config{
+		Dim:      100,
+		Window:   5,
+		Negative: 5,
+		Sample:   1e-3,
+		Alpha:    0.025,
+		Epochs:   5,
+		Workers:  runtime.GOMAXPROCS(0),
+	}
+}
+
+// Model holds one trained vector per vocabulary word.
+type Model struct {
+	Words   []string
+	Dim     int
+	Vectors []float32 // Words[i] is at Vectors[i*Dim : (i+1)*Dim]
+}
+
+const (
+	// Rounds stay small: shards read weights up to one round old, and large
+	// rounds make frequent words drift. See the README for the measurements.
+	defaultShardTokens = 100
+	maxRoundShards     = 8
+	wordsPerShard      = 2000
+
+	maxNegativeTable = 10_000_000
+	minAlphaFraction = 1e-4
+
+	// Sigmoid lookup table over [-maxExp, maxExp], as in word2vec.c.
+	expTableSize = 1000
+	maxExp       = 6
+)
+
+var sigmoidTable = func() []float32 {
+	table := make([]float32, expTableSize+1)
+	for i := range table {
+		e := math.Exp((float64(i)/expTableSize*2 - 1) * maxExp)
+		table[i] = float32(e / (e + 1))
+	}
+	return table
+}()
+
+// Train learns word vectors from corpus with skip-gram and negative sampling.
+// Shards train on private row copies and merge in shard order: race-free and deterministic.
+func Train(corpus *Corpus, cfg Config) (*Model, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	if len(corpus.tokens) == 0 || len(corpus.Words) != len(corpus.Counts) {
+		return nil, fmt.Errorf("corpus is empty or inconsistent; build it with ReadCorpus")
+	}
+	if cfg.shardTokens == 0 {
+		cfg.shardTokens = defaultShardTokens
+	}
+	vocab, dim := len(corpus.Words), cfg.Dim
+	if cfg.roundShards == 0 {
+		cfg.roundShards = max(1, min(maxRoundShards, vocab/wordsPerShard))
+	}
+	t := &trainer{
+		cfg:      cfg,
+		corpus:   corpus,
+		shards:   splitShards(corpus, cfg.shardTokens),
+		keep:     keepProbabilities(corpus.Counts, cfg.Sample),
+		negative: negativeTable(corpus.Counts, min(maxNegativeTable, 1000*vocab)),
+		input:    make([]float32, vocab*dim),
+		output:   make([]float32, vocab*dim),
+	}
+	// Small random inputs and zero outputs, as in word2vec.c.
+	initRNG := rand.NewPCG(cfg.Seed, math.MaxUint64)
+	for i := range t.input {
+		t.input[i] = (uniform(initRNG) - 0.5) / float32(dim)
+	}
+
+	states := make([]*shardState, min(cfg.roundShards, len(t.shards)))
+	for i := range states {
+		states[i] = &shardState{
+			input:  newRowCache(t.input, dim, vocab),
+			output: newRowCache(t.output, dim, vocab),
+			neu1e:  make([]float32, dim),
+		}
+	}
+
+	for epoch := range cfg.Epochs {
+		for first := 0; first < len(t.shards); first += cfg.roundShards {
+			round := states[:min(cfg.roundShards, len(t.shards)-first)]
+			t.parallel(len(round), func(i int) {
+				round[i].train(t, first+i, epoch)
+			})
+			// Each worker merges its own range of rows, so no two write the same row.
+			t.parallel(cfg.Workers, func(w int) {
+				lo, hi := w*vocab/cfg.Workers, (w+1)*vocab/cfg.Workers
+				for _, state := range round {
+					state.input.addDeltas(lo, hi)
+					state.output.addDeltas(lo, hi)
+				}
+			})
+		}
+	}
+	return &Model{Words: slices.Clone(corpus.Words), Dim: dim, Vectors: t.input}, nil
+}
+
+func (cfg Config) validate() error {
+	switch {
+	case cfg.Dim <= 0:
+		return fmt.Errorf("dimension must be greater than 0, got %d", cfg.Dim)
+	case cfg.Window <= 0:
+		return fmt.Errorf("window must be greater than 0, got %d", cfg.Window)
+	case cfg.Negative <= 0:
+		return fmt.Errorf("negative samples must be greater than 0, got %d", cfg.Negative)
+	case cfg.Sample < 0:
+		return fmt.Errorf("sample must not be negative, got %v", cfg.Sample)
+	case cfg.Alpha <= 0:
+		return fmt.Errorf("learning rate must be greater than 0, got %v", cfg.Alpha)
+	case cfg.Epochs <= 0:
+		return fmt.Errorf("epochs must be greater than 0, got %d", cfg.Epochs)
+	case cfg.Workers <= 0:
+		return fmt.Errorf("workers must be greater than 0, got %d", cfg.Workers)
+	}
+	return nil
+}
+
+type trainer struct {
+	cfg      Config
+	corpus   *Corpus
+	shards   []shard
+	keep     []float64 // subsampling keep probability per word
+	negative []int32   // negative sampling table
+	input    []float32 // word vectors, the model output
+	output   []float32 // context vectors, used only for training
+}
+
+// parallel runs fn(0) to fn(n-1) on up to cfg.Workers goroutines and waits.
+func (t *trainer) parallel(n int, fn func(i int)) {
+	var next atomic.Int64
+	var group sync.WaitGroup
+	for range min(t.cfg.Workers, n) {
+		group.Go(func() {
+			for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
+				fn(i)
+			}
+		})
+	}
+	group.Wait()
+}
+
+// shard is a run of whole sentences.
+type shard struct {
+	firstSentence, endSentence int
+}
+
+// splitShards cuts shards of at least size tokens; the cuts depend only on the corpus.
+func splitShards(corpus *Corpus, size int) []shard {
+	var shards []shard
+	first, start := 0, 0
+	for i, end := range corpus.sentenceEnds {
+		if end-start >= size || i == len(corpus.sentenceEnds)-1 {
+			shards = append(shards, shard{first, i + 1})
+			first, start = i+1, end
+		}
+	}
+	return shards
+}
+
+// shardState is the private memory of one shard in a round.
+type shardState struct {
+	input, output *rowCache
+	neu1e         []float32
+	sentence      []int32
+}
+
+func (s *shardState) train(t *trainer, index, epoch int) {
+	s.input.reset()
+	s.output.reset()
+	cfg, corpus := t.cfg, t.corpus
+	rng := rand.NewPCG(cfg.Seed, uint64(epoch)<<32|uint64(index))
+	totalTokens := float64(cfg.Epochs) * float64(len(corpus.tokens))
+
+	sh := t.shards[index]
+	for i := sh.firstSentence; i < sh.endSentence; i++ {
+		start := 0
+		if i > 0 {
+			start = corpus.sentenceEnds[i-1]
+		}
+		// Decay by corpus position, not a shared counter, so any worker gets the same rate.
+		done := float64(epoch)*float64(len(corpus.tokens)) + float64(start)
+		alpha := float32(cfg.Alpha * max(minAlphaFraction, 1-done/(totalTokens+1)))
+
+		s.sentence = subsample(s.sentence[:0], corpus.tokens[start:corpus.sentenceEnds[i]], t.keep, rng)
+		for pos, word := range s.sentence {
+			reduce := intN(rng, cfg.Window)
+			for c := pos - cfg.Window + reduce; c <= pos+cfg.Window-reduce; c++ {
+				if c == pos || c < 0 || c >= len(s.sentence) {
+					continue
+				}
+				s.trainPair(t, s.sentence[c], word, alpha, rng)
+			}
+		}
+	}
+	s.input.toDeltas()
+	s.output.toDeltas()
+}
+
+// trainPair trains context to predict word against negative samples.
+func (s *shardState) trainPair(t *trainer, context, word int32, alpha float32, rng *rand.PCG) {
+	// l1 stays valid below: only the output cache grows in this loop.
+	l1 := s.input.row(context)
+	clear(s.neu1e)
+	for d := range t.cfg.Negative + 1 {
+		target, label := word, float32(1)
+		if d > 0 {
+			target, label = t.negative[intN(rng, len(t.negative))], 0
+			if target == word {
+				continue
+			}
+		}
+		l2 := s.output.row(target)
+		var f float32
+		for i := range l1 {
+			f += l1[i] * l2[i]
+		}
+		var g float32
+		// Range check first, so a NaN from a diverging run never indexes the table.
+		switch {
+		case f > -maxExp && f < maxExp:
+			// 2.0 avoids integer division, which would misalign the table.
+			g = (label - sigmoidTable[int((f+maxExp)*(expTableSize/(2.0*maxExp)))]) * alpha
+		case f > 0:
+			g = (label - 1) * alpha
+		default:
+			g = label * alpha
+		}
+		for i := range l1 {
+			s.neu1e[i] += g * l2[i]
+			l2[i] += g * l1[i]
+		}
+	}
+	for i := range l1 {
+		l1[i] += s.neu1e[i]
+	}
+}
+
+// rowCache holds a shard's copy-on-write rows of a shared matrix.
+type rowCache struct {
+	shared []float32 // read-only while shards train
+	dim    int
+	slot   []int32   // position of each row in rows, or -1
+	rows   []int32   // copied rows, in order of first use
+	values []float32 // copies, then deltas after toDeltas
+}
+
+func newRowCache(shared []float32, dim, vocab int) *rowCache {
+	slot := make([]int32, vocab)
+	for i := range slot {
+		slot[i] = -1
+	}
+	return &rowCache{shared: shared, dim: dim, slot: slot}
+}
+
+// row returns the shard's copy of row r. It may move earlier copies.
+func (c *rowCache) row(r int32) []float32 {
+	s := c.slot[r]
+	if s < 0 {
+		s = int32(len(c.rows))
+		c.slot[r] = s
+		c.rows = append(c.rows, r)
+		c.values = append(c.values, c.shared[int(r)*c.dim:(int(r)+1)*c.dim]...)
+	}
+	return c.values[int(s)*c.dim : (int(s)+1)*c.dim]
+}
+
+// toDeltas turns the copies into changes against the shared rows.
+func (c *rowCache) toDeltas() {
+	for i, r := range c.rows {
+		delta := c.values[i*c.dim : (i+1)*c.dim]
+		for j, v := range c.shared[int(r)*c.dim : (int(r)+1)*c.dim] {
+			delta[j] -= v
+		}
+	}
+}
+
+// addDeltas adds the deltas of rows in [lo, hi) to the shared matrix.
+func (c *rowCache) addDeltas(lo, hi int) {
+	for i, r := range c.rows {
+		if int(r) < lo || int(r) >= hi {
+			continue
+		}
+		shared := c.shared[int(r)*c.dim : (int(r)+1)*c.dim]
+		for j, d := range c.values[i*c.dim : (i+1)*c.dim] {
+			shared[j] += d
+		}
+	}
+}
+
+func (c *rowCache) reset() {
+	for _, r := range c.rows {
+		c.slot[r] = -1
+	}
+	c.rows, c.values = c.rows[:0], c.values[:0]
+}
+
+// keepProbabilities applies the subsampling formula of word2vec.c.
+func keepProbabilities(counts []int64, sample float64) []float64 {
+	var total float64
+	for _, c := range counts {
+		total += float64(c)
+	}
+	keep := make([]float64, len(counts))
+	for i, c := range counts {
+		keep[i] = 1
+		if sample > 0 {
+			threshold := sample * total
+			keep[i] = min(1, (math.Sqrt(float64(c)/threshold)+1)*threshold/float64(c))
+		}
+	}
+	return keep
+}
+
+// subsample appends to dst the words of sentence that survive subsampling.
+func subsample(dst, sentence []int32, keep []float64, rng *rand.PCG) []int32 {
+	for _, word := range sentence {
+		if p := keep[word]; p < 1 && p < uniform64(rng) {
+			continue
+		}
+		dst = append(dst, word)
+	}
+	return dst
+}
+
+// negativeTable repeats each word in proportion to count^0.75.
+func negativeTable(counts []int64, size int) []int32 {
+	var total float64
+	for _, c := range counts {
+		total += math.Pow(float64(c), 0.75)
+	}
+	table := make([]int32, size)
+	word, cumulative := 0, math.Pow(float64(counts[0]), 0.75)/total
+	for i := range table {
+		table[i] = int32(word)
+		if float64(i+1)/float64(size) > cumulative && word < len(counts)-1 {
+			word++
+			cumulative += math.Pow(float64(counts[word]), 0.75) / total
+		}
+	}
+	return table
+}
+
+func uniform64(rng *rand.PCG) float64 {
+	return float64(rng.Uint64()>>11) / (1 << 53)
+}
+
+func uniform(rng *rand.PCG) float32 {
+	return float32(uniform64(rng))
+}
+
+// intN maps a random number to [0, n) without a division; the bias is negligible.
+func intN(rng *rand.PCG, n int) int {
+	return int((rng.Uint64() >> 32) * uint64(n) >> 32)
+}
+
+--- [origin/main] word2vec/train_bench_test.go ---
+package word2vec
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"testing"
+)
+
+// BenchmarkTrain trains one epoch on the first 10 MB of data/text8 (see the README).
+func BenchmarkTrain(b *testing.B) {
+	f, err := os.Open("../data/text8")
+	if err != nil {
+		b.Skip("data/text8 not found:", err)
+	}
+	defer f.Close()
+	corpus, err := ReadCorpus(io.LimitReader(f, 10_000_000), 5)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	counts := []int{1, 2, 4}
+	if n := runtime.NumCPU(); n > 4 {
+		counts = append(counts, n)
+	}
+	for _, workers := range counts {
+		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
+			cfg := DefaultConfig()
+			cfg.Epochs, cfg.Workers, cfg.Seed = 1, workers, 1
+			for b.Loop() {
+				if _, err := Train(corpus, cfg); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(b.N*corpus.Tokens())/b.Elapsed().Seconds(), "words/s")
+		})
+	}
+}
+
+--- [origin/main] word2vec/train_test.go ---
+package word2vec
+
+import (
+	"bytes"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gutsimoes/faro/core"
+	"github.com/gutsimoes/faro/dataset"
+)
+
+func TestTrainRejectsInvalidConfig(t *testing.T) {
+	corpus, err := ReadCorpus(strings.NewReader("a b a b"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+	}{
+		{"dim", func(c *Config) { c.Dim = 0 }},
+		{"window", func(c *Config) { c.Window = 0 }},
+		{"negative", func(c *Config) { c.Negative = 0 }},
+		{"sample", func(c *Config) { c.Sample = -1 }},
+		{"alpha", func(c *Config) { c.Alpha = 0 }},
+		{"epochs", func(c *Config) { c.Epochs = 0 }},
+		{"workers", func(c *Config) { c.Workers = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tc.change(&cfg)
+			if model, err := Train(corpus, cfg); err == nil || model != nil {
+				t.Errorf("got %v, %v; want nil model and an error", model, err)
+			}
+		})
+	}
+}
+
+func TestTrainRejectsEmptyCorpus(t *testing.T) {
+	if model, err := Train(&Corpus{}, DefaultConfig()); err == nil || model != nil {
+		t.Errorf("got %v, %v; want nil model and an error", model, err)
+	}
+}
+
+func TestKeepProbabilities(t *testing.T) {
+	counts := []int64{9000, 900, 90, 10}
+	keep := keepProbabilities(counts, 1e-2)
+	// (sqrt(count/(sample*total)) + 1) * sample*total/count, with total 10000.
+	if want := (math.Sqrt(90) + 1) * 100 / 9000; math.Abs(keep[0]-want) > 1e-12 {
+		t.Errorf("keep[0] = %v, want %v", keep[0], want)
+	}
+	if keep[0] >= keep[1] || keep[1] >= 1 {
+		t.Errorf("keep = %v, want frequent words kept less often", keep)
+	}
+	if keep[3] != 1 {
+		t.Errorf("keep for a rare word = %v, want 1", keep[3])
+	}
+	for _, p := range keepProbabilities(counts, 0) {
+		if p != 1 {
+			t.Errorf("sample 0 must keep every word, got %v", p)
+		}
+	}
+}
+
+func TestSubsampleIsSeeded(t *testing.T) {
+	keep := []float64{0.5, 1}
+	sentence := make([]int32, 1000)
+	for i := range sentence {
+		sentence[i] = int32(i % 2)
+	}
+	run := func(seed uint64) []int32 {
+		return subsample(nil, sentence, keep, rand.NewPCG(seed, 0))
+	}
+
+	first := run(1)
+	if !slices.Equal(first, run(1)) {
+		t.Error("same seed gave different subsamples")
+	}
+	if slices.Equal(first, run(2)) {
+		t.Error("different seeds gave the same subsample")
+	}
+	var kept [2]int
+	for _, id := range first {
+		kept[id]++
+	}
+	if kept[1] != 500 || kept[0] < 200 || kept[0] > 300 {
+		t.Errorf("kept %v of 500 each, want all of word 1 and about half of word 0", kept)
+	}
+}
+
+func TestNegativeTable(t *testing.T) {
+	counts := []int64{1000, 100, 10}
+	table := negativeTable(counts, 100000)
+	var got [3]float64
+	for _, id := range table {
+		got[id]++
+	}
+	var total float64
+	for _, c := range counts {
+		total += math.Pow(float64(c), 0.75)
+	}
+	for i, c := range counts {
+		want := math.Pow(float64(c), 0.75) / total
+		if share := got[i] / float64(len(table)); math.Abs(share-want) > 1e-3 {
+			t.Errorf("word %d: share %.4f, want %.4f", i, share, want)
+		}
+	}
+}
+
+func TestTrainIsDeterministic(t *testing.T) {
+	corpus := topicCorpus(t, 3000)
+	cfg := testConfig()
+	// Many rounds, a partial last round and more workers than shards per round.
+	cfg.shardTokens, cfg.roundShards = 700, 3
+
+	train := func(workers int, seed uint64) *Model {
+		cfg := cfg
+		cfg.Workers, cfg.Seed = workers, seed
+		model, err := Train(corpus, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return model
+	}
+
+	want := train(1, 7)
+	for _, workers := range []int{1, 2, 3, 8} {
+		if got := train(workers, 7); !sameBits(got.Vectors, want.Vectors) {
+			t.Errorf("workers=%d: vectors differ from workers=1", workers)
+		}
+	}
+	if sameBits(train(2, 8).Vectors, want.Vectors) {
+		t.Error("different seeds gave identical vectors")
+	}
+}
+
+func TestTrainGroupsWordsByContext(t *testing.T) {
+	corpus := topicCorpus(t, 3000)
+	for _, tc := range []struct {
+		name                     string
+		shardTokens, roundShards int
+	}{
+		// The defaults give one shard per round here; the others exercise the merge.
+		{"defaults", 0, 0},
+		{"2 shards per round", 100, 2},
+		{"8 shards per round", 100, 8},
+		{"8 small shards", 25, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.shardTokens, cfg.roundShards = tc.shardTokens, tc.roundShards
+			model, err := Train(corpus, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkTopics(t, model)
+		})
+	}
+}
+
+func checkTopics(t *testing.T, model *Model) {
+	t.Helper()
+	c, err := core.NewCollection(model.Dim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, word := range model.Words {
+		if err := c.Insert(word, model.Vectors[i*model.Dim:(i+1)*model.Dim]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	similarity := func(a, b string) float64 {
+		va, _ := c.Get(a)
+		vb, _ := c.Get(b)
+		return 1 - float64(core.CosineDistance(va, vb))
+	}
+
+	var sums [2]float64 // indexed by whether the two words share a topic
+	var pairs [2]int
+	for i, topic := range topics {
+		for j, other := range topics {
+			for _, a := range topic.items {
+				for _, b := range other.items {
+					if a == b {
+						continue
+					}
+					sameTopic := 0
+					if i == j {
+						sameTopic = 1
+					}
+					sums[sameTopic] += similarity(a, b)
+					pairs[sameTopic]++
+				}
+			}
+		}
+	}
+	same, different := sums[1]/float64(pairs[1]), sums[0]/float64(pairs[0])
+	if same-different < 0.3 {
+		t.Errorf("mean similarity: same topic %.3f, different topics %.3f; want a gap of at least 0.3", same, different)
+	}
+}
+
+func TestWriteTextRoundTrip(t *testing.T) {
+	model, err := Train(topicCorpus(t, 200), testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := model.WriteText(&buf); err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := dataset.LoadWithOptions(&buf, 0, dataset.LoadOptions{Strict: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Len() != len(model.Words) || c.Dim() != model.Dim {
+		t.Fatalf("loaded %d vectors of dim %d, want %d of dim %d", c.Len(), c.Dim(), len(model.Words), model.Dim)
+	}
+	for i, word := range model.Words {
+		got, ok := c.Get(word)
+		if !ok || !sameBits(got, model.Vectors[i*model.Dim:(i+1)*model.Dim]) {
+			t.Errorf("%q did not survive the round trip", word)
+		}
+	}
+}
+
+// topics are two groups of words that share no context words.
+var topics = []struct{ items, context []string }{
+	{[]string{"cat", "dog", "horse", "cow"}, []string{"pet", "fur", "tail", "farm", "eats"}},
+	{[]string{"car", "truck", "bus", "train"}, []string{"road", "wheel", "engine", "fuel", "drives"}},
+}
+
+// topicCorpus returns sentences that each mix one topic's items and context words.
+func topicCorpus(t *testing.T, sentences int) *Corpus {
+	t.Helper()
+	rng := rand.New(rand.NewPCG(42, 0))
+	var text strings.Builder
+	for range sentences {
+		topic := topics[rng.IntN(len(topics))]
+		for range 8 {
+			words := topic.context
+			if rng.IntN(2) == 0 {
+				words = topic.items
+			}
+			text.WriteString(words[rng.IntN(len(words))])
+			text.WriteByte(' ')
+		}
+		text.WriteByte('\n')
+	}
+	corpus, err := ReadCorpus(strings.NewReader(text.String()), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return corpus
+}
+
+func testConfig() Config {
+	cfg := DefaultConfig()
+	cfg.Dim, cfg.Window, cfg.Sample, cfg.Epochs, cfg.Workers, cfg.Seed = 16, 3, 0, 3, 2, 1
+	return cfg
+}
+
+func sameBits(a, b []float32) bool {
+	return slices.EqualFunc(a, b, func(x, y float32) bool {
+		return math.Float32bits(x) == math.Float32bits(y)
+	})
+}
+
+--- [origin/main] word2vec/write.go ---
+package word2vec
+
+import (
+	"bufio"
+	"io"
+	"strconv"
+)
+
+// WriteText writes a "count dim" header, then each word and its values.
+// Values use the shortest form that parses back to the same float32.
+func (m *Model) WriteText(w io.Writer) error {
+	out := bufio.NewWriter(w)
+	line := strconv.AppendInt(nil, int64(len(m.Words)), 10)
+	line = append(line, ' ')
+	line = strconv.AppendInt(line, int64(m.Dim), 10)
+	line = append(line, '\n')
+	if _, err := out.Write(line); err != nil {
+		return err
+	}
+	for i, word := range m.Words {
+		line = append(line[:0], word...)
+		for _, v := range m.Vectors[i*m.Dim : (i+1)*m.Dim] {
+			line = append(line, ' ')
+			line = strconv.AppendFloat(line, float64(v), 'g', -1, 32)
+		}
+		line = append(line, '\n')
+		if _, err := out.Write(line); err != nil {
+			return err
+		}
+	}
+	return out.Flush()
+}
+
+================ BRANCH: origin/feat-http-endpoints ================
+================ BRANCH: origin/feat-6-word-vector-loader ================
