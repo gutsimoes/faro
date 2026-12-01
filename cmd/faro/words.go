@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gutsimoes/faro/core"
+	"github.com/gutsimoes/faro/dataset"
+	"github.com/gutsimoes/faro/hnsw"
 	"github.com/gutsimoes/faro/word2vec"
 )
 
@@ -102,11 +104,15 @@ func runSimilar(args []string, out io.Writer) error {
 	words := flags.String("word", "", "comma-separated words to look up (required)")
 	k := flags.Int("k", 10, "neighbors per word")
 	limit := flags.Int("limit", 0, "read only the first N vectors; 0 reads all")
+	index := flags.String("index", "exact", "exact, or hnsw for an approximate index")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if *vectorsPath == "" || *words == "" {
 		return errors.New("similar needs -vectors and -word")
+	}
+	if *index != "exact" && *index != "hnsw" {
+		return fmt.Errorf("unknown index %q (want exact or hnsw)", *index)
 	}
 
 	f, err := os.Open(*vectorsPath)
@@ -114,14 +120,28 @@ func runSimilar(args []string, out io.Writer) error {
 		return err
 	}
 	defer f.Close()
-	vectors, err := word2vec.Load(f, *limit)
+	vectors, report, err := dataset.Load(f, *limit)
 	if err != nil {
 		return err
+	}
+	if report.SkippedLines > 0 {
+		fmt.Fprintf(os.Stderr, "skipped %d malformed lines, first at %s\n", report.SkippedLines, report.FirstSkippedError)
+	}
+
+	search := func(word string) ([]core.Result, error) {
+		return vectors.SearchByID(word, *k, core.CosineDistance)
+	}
+	if *index == "hnsw" {
+		ix, err := buildIndex(vectors)
+		if err != nil {
+			return err
+		}
+		search = func(word string) ([]core.Result, error) { return ix.SearchByID(word, *k) }
 	}
 
 	for _, word := range strings.Split(*words, ",") {
 		word = strings.TrimSpace(word)
-		results, err := vectors.SearchByID(word, *k, core.CosineDistance)
+		results, err := search(word)
 		if err != nil {
 			return err
 		}
@@ -132,4 +152,19 @@ func runSimilar(args []string, out io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// buildIndex copies the vectors into an HNSW index ranked by cosine distance.
+func buildIndex(vectors *core.Collection) (*hnsw.Index, error) {
+	ix, err := hnsw.New(vectors.Dim(), core.CosineDistance, hnsw.DefaultConfig())
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range vectors.IDs() {
+		vec, _ := vectors.Get(id)
+		if err := ix.Insert(id, vec); err != nil {
+			return nil, err
+		}
+	}
+	return ix, nil
 }

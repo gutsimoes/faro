@@ -2,7 +2,7 @@
 
 **Vector search with a good nose.**
 
-Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics. It also trains its own word vectors with word2vec, so there is something meaningful to search. The HTTP API for vectors, on-disk persistence, and HNSW indexing are planned.
+Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics. It also trains its own word vectors with word2vec, so there is something meaningful to search, and has an HNSW index for approximate search. The HTTP API for vectors and on-disk persistence are planned.
 
 > **Status:** early development. Not production-ready. APIs and file formats will change.
 
@@ -18,14 +18,13 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 - Distance metrics: cosine, Euclidean (L2), dot product, chosen per search
 - Word vectors trained from scratch (word2vec skip-gram with negative sampling), in parallel and reproducibly
 - Loading word vectors in the word2vec, GloVe, and fastText text format, and finding the nearest words to a word
+- HNSW index for approximate search, with recall and latency measured against exact search on word vectors
 
 **Core, planned**
 - Simple HTTP API to insert and query vectors
 - On-disk persistence
 
 **Stretch**
-- HNSW index for approximate search
-- Benchmarks comparing exact vs. approximate search (recall and latency)
 - Documentation site about the project and its development
 
 ## Exact search
@@ -35,10 +34,40 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 
 The collection holds a read lock until all workers submit their candidates. Workers check the context between distance calculations. A canceled query waits for its workers to finish and returns the context error. Sorts already in progress run to completion.
 
+`Collection.SearchByID(id, k, metric)` searches around a stored vector with the same validation and ranking as `Search`, and never returns that item itself.
+
 ## Loading word vectors
 
-`dataset.Load` skips malformed vector lines, including invalid values, wrong dimensions, and duplicate words. Its `LoadReport` gives the number skipped and details for the first skipped line. Use `dataset.LoadWithOptions` with `dataset.LoadOptions{Strict: true}` to stop at the first malformed vector instead; strict mode returns no partial collection. Invalid headers and reader errors remain fatal in either mode.
-`Collection.SearchByID(id, k, metric)` searches around a stored vector with the same validation and ranking as `Search`, and never returns that item itself.
+`dataset.Load` skips malformed vector lines, including invalid values, wrong dimensions, and duplicate words. Its `LoadReport` gives the number skipped and details for the first skipped line. Use `dataset.LoadWithOptions` with `dataset.LoadOptions{Strict: true}` to stop at the first malformed vector instead; strict mode returns no partial collection. Invalid headers and reader errors remain fatal in either mode. The file format and where to get vectors are in [docs/datasets.md](docs/datasets.md).
+
+## HNSW index
+
+Package `hnsw` builds a Hierarchical Navigable Small World graph: every vector is a node in layer 0, and each layer above keeps about 1/M of the nodes below it. A search walks greedily through the upper layers and then keeps the `efSearch` best candidates in layer 0. The answer is approximate, so a true neighbor can be missed.
+
+```go
+ix, err := hnsw.New(dim, core.CosineDistance, hnsw.DefaultConfig())
+err = ix.Insert("king", vec)
+results, err := ix.Search(query, 10)
+```
+
+`Config` has `M` (at most M links per node, 2·M in layer 0; default 16), `EfConstruction` (candidates while inserting; default 200), `EfSearch` (candidates while searching; default 64) and `Seed`. Node levels come from the seed, so the same seed and insertion order give the same graph. Each node keeps its closest neighbors, and a node with too many links drops the farthest. Searches can run concurrently under a read lock; `Insert` takes the index exclusively. There is no removal or persistence.
+
+`faro similar -index hnsw` answers with the index instead of exact search. For king and brazil it prints the same neighbors as exact search, listed under Word vectors. In one run, `faro similar -word king -k 5` took 44 s with `-index hnsw`, since it builds the index first, and 0.9 s with `-index exact`.
+
+On the vectors from the Word vectors section (71,290 words, 100 dimensions, cosine), with 1,000 words drawn with a fixed seed as queries and k=10, excluding the word itself:
+
+```sh
+go test ./hnsw -run '^$' -bench WordVectors -benchtime=1000x -count=3 -v
+```
+
+| Search | Time per query | Recall@10 | Speedup |
+| --- | ---: | ---: | ---: |
+| Exact (sequential `SearchByID`) | 22.81 ms | reference | 1× |
+| HNSW, efSearch=16 | 116.7 µs | 0.912 | 195× |
+| HNSW, efSearch=64 | 313.7 µs | 0.980 | 73× |
+| HNSW, efSearch=256 | 885.5 µs | 0.996 | 26× |
+
+Times are medians of three runs on Windows 11 with Go 1.27.4 and an Intel Core i7-1165G7, plugged in. Recall is the share of the exact top 10 that HNSW also returned, and speedup is the exact median divided by the HNSW median. Building the index took 52.0 s in the benchmark run. Exact search sorts every distance, so its time includes ranking the other 71,289 words. The benchmark is skipped if `data/vectors.txt` is missing.
 
 ## Word vectors
 

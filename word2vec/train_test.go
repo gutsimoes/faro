@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gutsimoes/faro/core"
+	"github.com/gutsimoes/faro/dataset"
 )
 
 func TestTrainRejectsInvalidConfig(t *testing.T) {
@@ -211,7 +212,7 @@ func TestWriteTextRoundTrip(t *testing.T) {
 	if err := model.WriteText(&buf); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Load(&buf, 0)
+	c, _, err := dataset.LoadWithOptions(&buf, 0, dataset.LoadOptions{Strict: true})
 	if err != nil {
 		t.Fatal(err)
 	}

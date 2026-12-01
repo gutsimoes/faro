@@ -24,18 +24,45 @@ func TestTrainThenSimilar(t *testing.T) {
 		t.Fatalf("train: %v\n%s", err, log.String())
 	}
 
+	outputs := map[string]string{}
+	for _, index := range []string{"exact", "hnsw"} {
+		var out bytes.Buffer
+		if err := runSimilar([]string{"-vectors", vectors, "-word", "cat, car", "-k", "3", "-index", index}, &out); err != nil {
+			t.Fatalf("similar -index %s: %v", index, err)
+		}
+		got := out.String()
+		for _, want := range []string{"cat\n", "car\n"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("-index %s: output does not list %q:\n%s", index, want, got)
+			}
+		}
+		if lines := strings.Count(got, "\n"); lines != 2*(1+3) {
+			t.Errorf("-index %s: got %d lines, want a title and 3 neighbors per word:\n%s", index, lines, got)
+		}
+		outputs[index] = got
+	}
+	// With a vocabulary this small, HNSW visits every word and must agree with exact search.
+	if outputs["exact"] != outputs["hnsw"] {
+		t.Errorf("exact and hnsw disagree:\n%s\n%s", outputs["exact"], outputs["hnsw"])
+	}
+
+	if err := runSimilar([]string{"-vectors", vectors, "-word", "cat", "-index", "lsh"}, io.Discard); err == nil {
+		t.Error("unknown index: want an error")
+	}
+}
+
+func TestSimilarSkipsMalformedLines(t *testing.T) {
+	vectors := filepath.Join(t.TempDir(), "vectors.txt")
+	text := "a 1 0\nbad 1 x\nb 0.9 0.1\nc 0 1\n"
+	if err := os.WriteFile(vectors, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var out bytes.Buffer
-	if err := runSimilar([]string{"-vectors", vectors, "-word", "cat, car", "-k", "3"}, &out); err != nil {
+	if err := runSimilar([]string{"-vectors", vectors, "-word", "a", "-k", "2"}, &out); err != nil {
 		t.Fatalf("similar: %v", err)
 	}
-	got := out.String()
-	for _, want := range []string{"cat\n", "car\n"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("output does not list %q:\n%s", want, got)
-		}
-	}
-	if lines := strings.Count(got, "\n"); lines != 2*(1+3) {
-		t.Errorf("got %d lines, want a title and 3 neighbors per word:\n%s", lines, got)
+	if got := out.String(); !strings.HasPrefix(got, "a\n  b ") || strings.Contains(got, "bad") {
+		t.Errorf("got:\n%s\nwant b first and no bad", got)
 	}
 }
 
