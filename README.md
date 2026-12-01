@@ -35,6 +35,9 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 
 The collection holds a read lock until all workers submit their candidates. Workers check the context between distance calculations. A canceled query waits for its workers to finish and returns the context error. Sorts already in progress run to completion.
 
+## Loading word vectors
+
+`dataset.Load` skips malformed vector lines, including invalid values, wrong dimensions, and duplicate words. Its `LoadReport` gives the number skipped and details for the first skipped line. Use `dataset.LoadWithOptions` with `dataset.LoadOptions{Strict: true}` to stop at the first malformed vector instead; strict mode returns no partial collection. Invalid headers and reader errors remain fatal in either mode.
 `Collection.SearchByID(id, k, metric)` searches around a stored vector with the same validation and ranking as `Search`, and never returns that item itself.
 
 ## Word vectors
