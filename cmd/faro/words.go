@@ -132,7 +132,7 @@ func runSimilar(args []string, out io.Writer) error {
 		return vectors.SearchByID(word, *k, core.CosineDistance)
 	}
 	if *index == "hnsw" {
-		ix, err := buildIndex(vectors)
+		ix, err := buildIndex(vectors, core.CosineDistance)
 		if err != nil {
 			return err
 		}
@@ -154,9 +154,9 @@ func runSimilar(args []string, out io.Writer) error {
 	return nil
 }
 
-// buildIndex copies the vectors into an HNSW index ranked by cosine distance.
-func buildIndex(vectors *core.Collection) (*hnsw.Index, error) {
-	ix, err := hnsw.New(vectors.Dim(), core.CosineDistance, hnsw.DefaultConfig())
+// buildIndex copies the vectors into an HNSW index ranked by metric.
+func buildIndex(vectors *core.Collection, metric core.Metric) (*hnsw.Index, error) {
+	ix, err := hnsw.New(vectors.Dim(), metric, hnsw.DefaultConfig())
 	if err != nil {
 		return nil, err
 	}
