@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/gutsimoes/faro/core"
 	"github.com/gutsimoes/faro/server"
 )
 
@@ -36,10 +37,11 @@ func main() {
 // serve runs the HTTP API.
 func serve() {
 	addr := flag.String("addr", ":8080", "address to listen on")
+	dim := flag.Int("dim", 128, "dimension of stored vectors")
 	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "usage: faro [-addr address]   serve the HTTP API")
-		fmt.Fprintln(flag.CommandLine.Output(), "       faro train -h           train word vectors")
-		fmt.Fprintln(flag.CommandLine.Output(), "       faro similar -h         find the nearest words")
+		fmt.Fprintln(flag.CommandLine.Output(), "usage: faro [-addr address] [-dim n]   serve the HTTP API")
+		fmt.Fprintln(flag.CommandLine.Output(), "       faro train -h                    train word vectors")
+		fmt.Fprintln(flag.CommandLine.Output(), "       faro similar -h                  find the nearest words")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -48,6 +50,11 @@ func serve() {
 		log.Fatalf("unknown command %q (want train, similar, or no command to serve)", flag.Arg(0))
 	}
 
+	col, err := core.NewCollection(*dim)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	log.Printf("faro %s listening on %s", version, *addr)
-	log.Fatal(http.ListenAndServe(*addr, server.NewHandler()))
+	log.Fatal(http.ListenAndServe(*addr, server.NewHandler(col)))
 }

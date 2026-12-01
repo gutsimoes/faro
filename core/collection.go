@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -24,6 +25,9 @@ type Result struct {
 	ID       string
 	Distance float32
 }
+
+// ErrDuplicateID is returned by Insert when the ID is already stored.
+var ErrDuplicateID = errors.New("id already exists")
 
 func NewCollection(dim int) (*Collection, error) {
 	if dim <= 0 {
@@ -60,7 +64,7 @@ func (c *Collection) Insert(id string, vec []float32) error {
 	defer c.mu.Unlock() // unlocks when the function returns
 
 	if _, exists := c.pos[id]; exists {
-		return fmt.Errorf("id %q already exists", id)
+		return fmt.Errorf("%w: %q", ErrDuplicateID, id)
 	}
 
 	c.pos[id] = len(c.ids)
