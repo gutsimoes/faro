@@ -62,12 +62,12 @@ go test ./hnsw -run '^$' -bench WordVectors -benchtime=1000x -count=3 -v
 
 | Search | Time per query | Recall@10 | Speedup |
 | --- | ---: | ---: | ---: |
-| Exact (sequential `SearchByID`) | 22.81 ms | reference | 1× |
-| HNSW, efSearch=16 | 116.7 µs | 0.912 | 195× |
-| HNSW, efSearch=64 | 313.7 µs | 0.980 | 73× |
-| HNSW, efSearch=256 | 885.5 µs | 0.996 | 26× |
+| Exact (sequential `SearchByID`) | 9.69 ms | reference | 1× |
+| HNSW, efSearch=16 | 116.7 µs | 0.912 | 83× |
+| HNSW, efSearch=64 | 313.7 µs | 0.980 | 31× |
+| HNSW, efSearch=256 | 885.5 µs | 0.996 | 11× |
 
-Times are medians of three runs on Windows 11 with Go 1.27.4 and an Intel Core i7-1165G7, plugged in. Recall is the share of the exact top 10 that HNSW also returned, and speedup is the exact median divided by the HNSW median. Building the index took 52.0 s in the benchmark run. Exact search sorts every distance, so its time includes ranking the other 71,289 words. The benchmark is skipped if `data/vectors.txt` is missing.
+Times are medians of three runs on Windows 11 with Go 1.27.4 and an Intel Core i7-1165G7, plugged in. Recall is the share of the exact top 10 that HNSW also returned, and speedup is the exact median divided by the HNSW median. Building the index took 52.0 s in the benchmark run. The exact row was measured again after bounded top-k (see Benchmarks), with `-bench 'WordVectors/exact'`; before it, exact search sorted every distance and took 22.81 ms. It still computes the distance to all other 71,289 words. The benchmark is skipped if `data/vectors.txt` is missing.
 
 ## Word vectors
 
@@ -137,6 +137,19 @@ Results below are medians of three runs on Linux amd64 with Go 1.27.1 and an AMD
 | 10,000 | 128 | 2,331.8 | 2,294.5 | 1,734.2 | 857.3 | 2.72× |
 
 Sequential search was faster with 100 vectors. With 10,000 vectors and 128 dimensions, four workers cut query time from 2.33 ms to 0.86 ms and increased allocated bytes from 245,856 to 265,024 per query. Across these cases, sequential search made 4 allocations per query and the parallel variants made 12, 19, and 32 with one, two, and four workers respectively.
+
+### Bounded top-k
+
+The table above was measured when every search computed all distances, sorted them and kept k. Now `Search`, `SearchByID` and each `SearchParallel` worker keep only the best k in a heap of size k while they scan, with the same tie-break by ID, so the results are the same. Before and after were measured with the command above on the same machine (Windows 11, Go 1.27.4, Intel Core i7-1165G7), median of three runs each. Times are in microseconds per query.
+
+| Vectors | Dimensions | Search | Before | After | Speedup | Allocations |
+| ---: | ---: | --- | ---: | ---: | ---: | --- |
+| 1,000 | 128 | Sequential | 222.9 | 108.2 | 2.06× | 4 → 1 |
+| 10,000 | 16 | Sequential | 1,782.7 | 142.5 | 12.51× | 4 → 1 |
+| 10,000 | 128 | Sequential | 2,744.4 | 1,074.8 | 2.55× | 4 → 1 |
+| 10,000 | 128 | 4 workers | 1,010.6 | 416.5 | 2.43× | 32 → 18 |
+
+With 10,000 vectors, a sequential search now allocates 240 bytes instead of 245,856. The gain is largest with 16 dimensions, where each distance is cheaper to compute, so the old sort was a larger share of each query.
 
 ## Non-goals
 
