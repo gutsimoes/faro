@@ -2,9 +2,31 @@
 
 **Vector search with a good nose.**
 
-Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics. It also trains its own word vectors with word2vec, so there is something meaningful to search, and has an HNSW index for approximate search. The HTTP API for vectors and on-disk persistence are planned.
+Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics, and a small HTTP API to insert and search vectors. It also trains its own word vectors with word2vec, so there is something meaningful to search, and has an HNSW index for approximate search. On-disk persistence is planned.
 
 > **Status:** early development. Not production-ready. APIs and file formats will change.
+
+## Quick start
+
+Start the server with the dimension of your vectors (the default is 128):
+
+```sh
+go run ./cmd/faro -dim 2
+```
+
+In another terminal, insert two vectors and search for the nearest ones:
+
+```sh
+curl -X POST localhost:8080/vectors -d '{"id":"a","vector":[10,0]}'
+curl -X POST localhost:8080/vectors -d '{"id":"b","vector":[1,1]}'
+curl -X POST localhost:8080/search -d '{"vector":[1,0],"k":2,"metric":"l2"}'
+```
+
+```json
+{"results":[{"id":"b","distance":1},{"id":"a","distance":9}]}
+```
+
+Vectors live in memory only, so they are lost when the server stops.
 
 ## Why this exists
 
@@ -20,9 +42,9 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 - Loading word vectors in the word2vec, GloVe, and fastText text format, and finding the nearest words to a word
 - HNSW index for approximate search, with recall and latency measured against exact search on word vectors
 - `faro bench`: latency, QPS and recall@k on SIFT, checked against its published ground truth
+- Simple HTTP API to insert and query vectors
 
 **Core, planned**
-- Simple HTTP API to insert and query vectors
 - On-disk persistence
 
 **Stretch**
@@ -36,6 +58,26 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 The collection holds a read lock until all workers submit their candidates. Workers check the context between distance calculations. A canceled query waits for its workers to finish and returns the context error. Sorts already in progress run to completion.
 
 `Collection.SearchByID(id, k, metric)` searches around a stored vector with the same validation and ranking as `Search`, and never returns that item itself.
+
+## HTTP API
+
+The server holds a single collection whose dimension is set with `-dim`. Requests and responses are JSON. Errors return `{"error": "message"}`.
+
+| Route | Request | Success | Errors |
+| --- | --- | --- | --- |
+| `POST /vectors` | `{"id": "a", "vector": [0.1, 0.2]}` | `201` `{"id": "a"}` | `400` invalid input, `409` duplicate ID |
+| `POST /search` | `{"vector": [0.1, 0.2], "k": 5, "metric": "cosine"}` | `200` `{"results": [{"id": "a", "distance": 0.01}]}` | `400` invalid input |
+| `GET /health` | | `200` `{"status": "ok"}` | |
+
+`metric` is required and case-sensitive:
+
+| Name | Distance |
+| --- | --- |
+| `l2` | Euclidean distance |
+| `cosine` | One minus cosine similarity |
+| `dot` | Negated dot product |
+
+Results are ordered by ascending distance, with ties broken by ID. A `k` larger than the collection returns every vector, and an empty collection returns `"results": []`. Request bodies are limited to 1 MiB and must contain a single JSON object without unknown fields. A distance too large for `float32` returns `500`.
 
 ## Loading word vectors
 

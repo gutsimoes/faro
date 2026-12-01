@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"math"
 	"slices"
 	"testing"
@@ -49,6 +50,18 @@ func TestInsertRejectsInvalidInput(t *testing.T) {
 	}
 	if c.Len() != 1 {
 		t.Errorf("Len() = %d after rejected inserts, want 1", c.Len())
+	}
+}
+
+func TestInsertDuplicateReturnsErrDuplicateID(t *testing.T) {
+	c := newTestCollection(t)
+	if err := c.Insert("a", []float32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := c.Insert("a", []float32{3, 4})
+	if !errors.Is(err, ErrDuplicateID) {
+		t.Errorf("Insert duplicate: got %v, want ErrDuplicateID", err)
 	}
 }
 
