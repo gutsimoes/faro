@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 )
 
 const (
@@ -169,4 +172,62 @@ func Load(r io.Reader) (*Collection, error) {
 		data: data,
 		pos:  pos,
 	}, nil
+}
+
+// SaveFile writes the collection to path on disk
+func (c *Collection) SaveFile(directoryPath string, fileName string) (err error) {
+	if err := validateFileName(fileName); err != nil {
+		return err
+	}
+
+	fileName += ".faro"
+
+	if len(fileName) > 255 {
+		return fmt.Errorf("file name %q too long: exceeds 255 bytes", fileName)
+	}
+
+	file, err := os.Create(filepath.Join(directoryPath, fileName))
+
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+
+	return c.Save(file)
+}
+
+func validateFileName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("file name cannot be empty")
+	}
+
+	if name == "." || name == ".." {
+		return fmt.Errorf("invalid file name %q", name)
+	}
+
+	if strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("file name %q cannot contain path separators", name)
+	}
+
+	if strings.ContainsRune(name, '\x00') {
+		return fmt.Errorf("file name %q cannot contain null bytes", name)
+	}
+
+	return nil
+}
+
+// LoadFile opens path from disk and loads a Collection from it.
+func LoadFile(filePath string) (*Collection, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	return Load(file)
 }
