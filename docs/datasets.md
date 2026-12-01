@@ -2,13 +2,18 @@
 
 Faro can load pre-trained word vectors for testing search on real data. **These files are not committed.** Put them in `data/`, which is listed in `.gitignore`.
 
-Load a file with `dataset.Load(r io.Reader, limit int) (*core.Collection, error)`. Each word becomes a vector ID in the collection. If `limit` is greater than 0, Load stops after inserting `limit` vectors. The header and blank lines don't count toward the limit, and lines after the limit are never read. A `limit` of 0 reads the whole file.
+Load a file with `dataset.Load(r io.Reader, limit int) (*core.Collection, dataset.LoadReport, error)`. Each word becomes a vector ID in the collection. If `limit` is greater than 0, Load stops after inserting `limit` valid vectors. The header, blank lines and skipped vectors don't count toward the limit; lines after the limit is reached are never read. A `limit` of 0 reads the whole file.
 
 ```go
 f, err := os.Open("data/cc.pt.300.100k.vec")
 if err != nil { /* ... */ }
 defer f.Close()
-c, err := dataset.Load(bufio.NewReader(f), 100_000)
+c, report, err := dataset.Load(bufio.NewReader(f), 100_000)
+if err != nil { /* ... */ }
+if report.SkippedLines > 0 {
+    log.Printf("skipped %d vector lines; first: line %d: %s",
+        report.SkippedLines, report.FirstSkippedLine, report.FirstSkippedError)
+}
 ```
 
 ## Expected format
@@ -16,20 +21,18 @@ c, err := dataset.Load(bufio.NewReader(f), 100_000)
 Plain text in the word2vec, GloVe and fastText text format:
 
 - One word per line, followed by its values, separated by ASCII whitespace (space, tab, `\r` and similar). A no-break space (U+00A0) is part of the word, as in fastText.
-- An optional `count dim` header on the first non-blank line, made of exactly two non-negative integers. The dimension comes from the header if there is one, otherwise from the first vector. The header's count is not checked or used.
+- An optional `count dim` header on the first non-blank line, made of exactly two non-negative integers. The dimension comes from the header if there is one, otherwise from the first valid vector. The header's count is not checked or used.
 - Blank lines, CRLF line endings and a UTF-8 BOM are accepted.
 
-Load returns an error, and no collection, if:
+By default, malformed vector lines are skipped. This includes:
 
-- `limit` is negative
-- the file has no vectors (it is empty, only blank lines, or only a header)
-- the header's dimension is 0
-- a word has no values, or a different number of values from the header or first vector
-- a value is not a number, is NaN or ±Inf, or is out of float32 range
-- a word appears more than once
-- a line is longer than 1 MB
+- a word with no values, or a different number of values from the header or first valid vector
+- a value that is not a number, is NaN or ±Inf, or is out of float32 range
+- a word that appears more than once
 
-Errors other than the first two give the line number. There is no lenient mode: one bad line stops the whole load.
+`LoadReport` gives the total number of skipped lines and the line number and error for the first one. It does not retain every skipped error. Use `dataset.LoadWithOptions(r, limit, dataset.LoadOptions{Strict: true})` to stop at the first malformed vector; strict mode returns no partial collection.
+
+The following remain fatal in either mode: a negative `limit`, an invalid header dimension, a line longer than 1 MB, a reader error, or a file with no valid vectors.
 
 ## Sources
 
@@ -73,7 +76,7 @@ When `head` has enough lines it exits, which stops the download. `curl` and `gun
 
 ## Loading results
 
-`data/cc.pt.300.100k.vec` loaded with `dataset.Load` on an Apple M2 running macOS. Peak RSS is the "maximum resident set size" reported by `/usr/bin/time -l`. Load time was measured around the `Load` call only.
+Historical baseline: `data/cc.pt.300.100k.vec` was loaded with the then-strict `dataset.Load` on an Apple M2 running macOS. Peak RSS is the "maximum resident set size" reported by `/usr/bin/time -l`. Load time was measured around the `Load` call only. These measurements predate the lenient default described above and have not been rerun since that change.
 
 | limit | Error | Len | Dim | Load time | Peak RSS |
 |---:|---|---:|---:|---:|---:|
@@ -81,7 +84,7 @@ When `head` has enough lines it exits, which stops the download. `curl` and `gun
 | 20,000 | none | 20,000 | 300 | 0.68 s | 154 MB |
 | 100,000 | none | 100,000 | 300 | 2.25 s | 692 MB |
 
-Data checks on the first 100,000 words: every line has 301 columns (the word plus 300 values), there are no duplicate words, and every value is a valid decimal number. There are no tabs, CR characters or no-break spaces.
+Data checks on the first 100,000 vector lines: each has 301 columns (the word plus 300 values), there are no duplicate words, and every value is a valid decimal number. There are no tabs, CR characters or no-break spaces.
 
 ### Sanity check
 
@@ -105,5 +108,13 @@ Cosine nearest neighbors (`core.CosineDistance`, k = 10) from the 100,000-word c
 ## Known limitations
 
 - **Memory:** peak memory is about 6× the raw vector data. 100,000 × 300 float32 values is about 114 MB, but the peak was 692 MB. Load doesn't use the header's count to reserve space, so `Collection.Insert` in `core/collection.go` grows its arrays with `append` as words are added. Every line also creates temporary strings.
-- **No lenient mode:** one bad line (for example a duplicate word, NaN or wrong column count) stops the whole load. Bad lines can't be skipped and counted.
+- **Skip details:** lenient loading reports the total skipped-line count and only the first skipped line's details; it does not retain diagnostics for every skipped line. Use strict mode when any malformed vector should reject the entire load.
 - **Rest of the file unchecked:** only the first 100,000 of the 2,000,000 fastText words have been loaded and checked.
+
+## Development log
+
+### 2026-12-01: Real-data test and loader policy
+
+The initial test loaded the first 100,000 fastText Portuguese vectors without errors. No malformed rows or duplicate words were found in that sample, so the test itself did not require a lenient mode. At the time, however, one bad vector later in a large file would have caused `Load` to return an error and discard access to every vector already read.
+
+That fail-fast behavior was changed because losing an otherwise useful large collection over one malformed vector was not a good default. `dataset.Load` now skips malformed vector lines and reports how many it skipped; strict loading remains available through `LoadWithOptions(..., LoadOptions{Strict: true})`. The historical measurements and neighbor checks above describe the original test, not a fresh benchmark of the updated loader.
