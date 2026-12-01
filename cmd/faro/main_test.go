@@ -24,18 +24,30 @@ func TestTrainThenSimilar(t *testing.T) {
 		t.Fatalf("train: %v\n%s", err, log.String())
 	}
 
-	var out bytes.Buffer
-	if err := runSimilar([]string{"-vectors", vectors, "-word", "cat, car", "-k", "3"}, &out); err != nil {
-		t.Fatalf("similar: %v", err)
-	}
-	got := out.String()
-	for _, want := range []string{"cat\n", "car\n"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("output does not list %q:\n%s", want, got)
+	outputs := map[string]string{}
+	for _, index := range []string{"exact", "hnsw"} {
+		var out bytes.Buffer
+		if err := runSimilar([]string{"-vectors", vectors, "-word", "cat, car", "-k", "3", "-index", index}, &out); err != nil {
+			t.Fatalf("similar -index %s: %v", index, err)
 		}
+		got := out.String()
+		for _, want := range []string{"cat\n", "car\n"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("-index %s: output does not list %q:\n%s", index, want, got)
+			}
+		}
+		if lines := strings.Count(got, "\n"); lines != 2*(1+3) {
+			t.Errorf("-index %s: got %d lines, want a title and 3 neighbors per word:\n%s", index, lines, got)
+		}
+		outputs[index] = got
 	}
-	if lines := strings.Count(got, "\n"); lines != 2*(1+3) {
-		t.Errorf("got %d lines, want a title and 3 neighbors per word:\n%s", lines, got)
+	// With a vocabulary this small, HNSW visits every word and must agree with exact search.
+	if outputs["exact"] != outputs["hnsw"] {
+		t.Errorf("exact and hnsw disagree:\n%s\n%s", outputs["exact"], outputs["hnsw"])
+	}
+
+	if err := runSimilar([]string{"-vectors", vectors, "-word", "cat", "-index", "lsh"}, io.Discard); err == nil {
+		t.Error("unknown index: want an error")
 	}
 }
 
