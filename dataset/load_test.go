@@ -76,9 +76,12 @@ func TestLoadValid(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c, err := Load(strings.NewReader(tt.input), tt.limit)
+			c, report, err := Load(strings.NewReader(tt.input), tt.limit)
 			if err != nil {
 				t.Fatalf("Load: %v", err)
+			}
+			if report.SkippedLines != 0 {
+				t.Errorf("SkippedLines = %d, want 0", report.SkippedLines)
 			}
 			if c.Len() != len(tt.want) {
 				t.Errorf("Len() = %d, want %d", c.Len(), len(tt.want))
@@ -119,7 +122,7 @@ func TestLoadErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c, err := Load(strings.NewReader(tt.input), tt.limit)
+			c, _, err := LoadWithOptions(strings.NewReader(tt.input), tt.limit, LoadOptions{Strict: true})
 			if err == nil {
 				t.Fatalf("Load = %v, nil; want error", c)
 			}
@@ -133,6 +136,36 @@ func TestLoadErrors(t *testing.T) {
 	}
 }
 
+func TestLoadSkipsMalformedVectors(t *testing.T) {
+	input := "bad nope\nvalid 1 2\na 3 4\nvalid 5 6\nwrong 7\nlast 8 9\n"
+	c, report, err := Load(strings.NewReader(input), 0)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if report.SkippedLines != 3 {
+		t.Errorf("SkippedLines = %d, want 3", report.SkippedLines)
+	}
+	if report.FirstSkippedLine != 1 {
+		t.Errorf("FirstSkippedLine = %d, want 1", report.FirstSkippedLine)
+	}
+	if !strings.Contains(report.FirstSkippedError, "invalid syntax") {
+		t.Errorf("FirstSkippedError = %q, want numeric parse error", report.FirstSkippedError)
+	}
+	if c.Len() != 3 {
+		t.Fatalf("Len() = %d, want 3", c.Len())
+	}
+	for word, want := range map[string][]float32{
+		"valid": {1, 2},
+		"a":     {3, 4},
+		"last":  {8, 9},
+	} {
+		got, found := c.Get(word)
+		if !found || !slices.Equal(got, want) {
+			t.Errorf("Get(%q) = %v, %t; want %v, true", word, got, found, want)
+		}
+	}
+}
+
 func TestLoadLongLine(t *testing.T) {
 	// ~120 KB, past bufio.Scanner's default 64 KB limit.
 	var b strings.Builder
@@ -141,7 +174,7 @@ func TestLoadLongLine(t *testing.T) {
 	for range dim {
 		b.WriteString(" 0.123")
 	}
-	c, err := Load(strings.NewReader(b.String()), 0)
+	c, _, err := Load(strings.NewReader(b.String()), 0)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
