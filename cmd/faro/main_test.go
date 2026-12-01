@@ -51,6 +51,21 @@ func TestTrainThenSimilar(t *testing.T) {
 	}
 }
 
+func TestSimilarSkipsMalformedLines(t *testing.T) {
+	vectors := filepath.Join(t.TempDir(), "vectors.txt")
+	text := "a 1 0\nbad 1 x\nb 0.9 0.1\nc 0 1\n"
+	if err := os.WriteFile(vectors, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := runSimilar([]string{"-vectors", vectors, "-word", "a", "-k", "2"}, &out); err != nil {
+		t.Fatalf("similar: %v", err)
+	}
+	if got := out.String(); !strings.HasPrefix(got, "a\n  b ") || strings.Contains(got, "bad") {
+		t.Errorf("got:\n%s\nwant b first and no bad", got)
+	}
+}
+
 func TestTrainChecksOutputBeforeTraining(t *testing.T) {
 	dir := t.TempDir()
 	corpus := filepath.Join(dir, "corpus.txt")

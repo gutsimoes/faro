@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/gutsimoes/faro/core"
-	"github.com/gutsimoes/faro/word2vec"
+	"github.com/gutsimoes/faro/dataset"
 )
 
 // BenchmarkWordVectors compares exact and HNSW search on data/vectors.txt (see the README).
@@ -18,7 +18,7 @@ func BenchmarkWordVectors(b *testing.B) {
 	if err != nil {
 		b.Skip("data/vectors.txt not found:", err)
 	}
-	c, err := word2vec.Load(f, 0)
+	c, _, err := dataset.Load(f, 0)
 	f.Close()
 	if err != nil {
 		b.Fatal(err)

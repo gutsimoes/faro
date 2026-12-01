@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gutsimoes/faro/core"
+	"github.com/gutsimoes/faro/dataset"
 	"github.com/gutsimoes/faro/hnsw"
 	"github.com/gutsimoes/faro/word2vec"
 )
@@ -119,9 +120,12 @@ func runSimilar(args []string, out io.Writer) error {
 		return err
 	}
 	defer f.Close()
-	vectors, err := word2vec.Load(f, *limit)
+	vectors, report, err := dataset.Load(f, *limit)
 	if err != nil {
 		return err
+	}
+	if report.SkippedLines > 0 {
+		fmt.Fprintf(os.Stderr, "skipped %d malformed lines, first at %s\n", report.SkippedLines, report.FirstSkippedError)
 	}
 
 	search := func(word string) ([]core.Result, error) {

@@ -1,4 +1,4 @@
-// Package word2vec trains skip-gram word vectors and reads and writes them as text.
+// Package word2vec trains skip-gram word vectors and writes them as text.
 package word2vec
 
 import (
