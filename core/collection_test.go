@@ -113,6 +113,23 @@ func TestGetMissingID(t *testing.T) {
 	}
 }
 
+func TestIDsReturnsCopyInInsertOrder(t *testing.T) {
+	c := newTestCollection(t)
+	for _, id := range []string{"b", "a", "c"} {
+		if err := c.Insert(id, []float32{1, 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := c.IDs()
+	if want := []string{"b", "a", "c"}; !slices.Equal(ids, want) {
+		t.Fatalf("IDs() = %v, want %v", ids, want)
+	}
+	ids[0] = "changed"
+	if got := c.IDs(); got[0] != "b" {
+		t.Errorf("IDs()[0] after modifying returned slice = %q, want %q", got[0], "b")
+	}
+}
+
 func TestSearchOrdersByDistance(t *testing.T) {
 	c := newTestCollection(t)
 	for id, vec := range map[string][]float32{
@@ -231,4 +248,74 @@ func TestL2(t *testing.T) {
 	if got := L2([]float32{1, 2, 3}, []float32{1, 2, 3}); got != 0 {
 		t.Errorf("L2 of equal vectors = %v, want 0", got)
 	}
+}
+
+func TestSearchByIDExcludesItself(t *testing.T) {
+	c := newTestCollection(t)
+	for _, item := range []struct {
+		id  string
+		vec []float32
+	}{
+		{"king", []float32{1, 1}},
+		{"a-copy", []float32{1, 1}}, // same vector, sorts before "king" on ties
+		{"queen", []float32{1, 0.9}},
+		{"car", []float32{-1, 0}},
+	} {
+		if err := c.Insert(item.id, item.vec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		k    int
+		want []string
+	}{
+		{1, []string{"a-copy"}},
+		{2, []string{"a-copy", "queen"}},
+		{10, []string{"a-copy", "queen", "car"}},
+	} {
+		got, err := c.SearchByID("king", tc.k, CosineDistance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ids := resultIDs(got); !slices.Equal(ids, tc.want) {
+			t.Errorf("SearchByID(king, %d) = %v, want %v", tc.k, ids, tc.want)
+		}
+	}
+}
+
+func TestSearchByIDRejectsInvalidInput(t *testing.T) {
+	c := newTestCollection(t)
+	if err := c.Insert("a", []float32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		id     string
+		k      int
+		metric Metric
+	}{
+		{"unknown id", "missing", 1, L2},
+		{"k=0", "a", 0, L2},
+		{"nil metric", "a", 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := c.SearchByID(tc.id, tc.k, tc.metric); err == nil || got != nil {
+				t.Errorf("got %v, %v; want nil results and an error", got, err)
+			}
+		})
+	}
+
+	got, err := c.SearchByID("a", 5, L2)
+	if err != nil || len(got) != 0 {
+		t.Errorf("only item: got %v, %v; want no results and no error", got, err)
+	}
+}
+
+func resultIDs(results []Result) []string {
+	ids := make([]string, len(results))
+	for i, r := range results {
+		ids[i] = r.ID
+	}
+	return ids
 }

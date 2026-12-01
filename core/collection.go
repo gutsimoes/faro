@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"sync"
 )
 
@@ -87,32 +86,54 @@ func (c *Collection) Get(id string) ([]float32, bool) {
 	return slices.Clone(c.data[start : start+c.dim]), true
 }
 
+// IDs returns a copy of the stored IDs in insertion order.
+func (c *Collection) IDs() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return slices.Clone(c.ids)
+}
+
 // Search returns up to k nearest neighbors of query according to metric.
-// ties are decided by ID so results are always stable. has to scan every vector
+// ties are decided by ID so results are always stable. has to scan every vector,
+// but only the best k are kept
 func (c *Collection) Search(query []float32, k int, metric Metric) ([]Result, error) {
 	if err := c.validateSearch(query, k, metric); err != nil {
 		return nil, err
 	}
 	c.mu.RLock()
-	results := make([]Result, len(c.ids))
+	top := newTopK(k, len(c.ids))
 	for i, id := range c.ids {
 		vec := c.data[i*c.dim : (i+1)*c.dim]
-		results[i] = Result{ID: id, Distance: metric(query, vec)}
+		top.add(Result{ID: id, Distance: metric(query, vec)})
 	}
 	c.mu.RUnlock()
-
-	return rankResults(results, k), nil
+	return top.sorted(), nil
 }
 
-func rankResults(results []Result, k int) []Result {
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].Distance == results[j].Distance {
-			return results[i].ID < results[j].ID
+// SearchByID returns up to k neighbors of the vector stored under id, excluding id itself.
+func (c *Collection) SearchByID(id string, k int, metric Metric) ([]Result, error) {
+	c.mu.RLock()
+	index, exists := c.pos[id]
+	if !exists {
+		c.mu.RUnlock()
+		return nil, fmt.Errorf("id %q not found", id)
+	}
+	query := c.data[index*c.dim : (index+1)*c.dim]
+	if err := c.validateSearch(query, k, metric); err != nil {
+		c.mu.RUnlock()
+		return nil, err
+	}
+	top := newTopK(k, len(c.ids)-1)
+	for i, other := range c.ids {
+		// Skip by position: with ties, the item itself may not rank first.
+		if i == index {
+			continue
 		}
-		return results[i].Distance < results[j].Distance
-	})
-
-	return results[:min(k, len(results))]
+		vec := c.data[i*c.dim : (i+1)*c.dim]
+		top.add(Result{ID: other, Distance: metric(query, vec)})
+	}
+	c.mu.RUnlock()
+	return top.sorted(), nil
 }
 
 func (c *Collection) validateSearch(query []float32, k int, metric Metric) error {
