@@ -25,6 +25,8 @@ func main() {
 		err = runTrain(os.Args[2:], os.Stderr)
 	case "similar":
 		err = runSimilar(os.Args[2:], os.Stdout)
+	case "bench":
+		err = runBench(os.Args[2:], os.Stdout)
 	default:
 		serve()
 		return
@@ -42,12 +44,13 @@ func serve() {
 		fmt.Fprintln(flag.CommandLine.Output(), "usage: faro [-addr address] [-dim n]   serve the HTTP API")
 		fmt.Fprintln(flag.CommandLine.Output(), "       faro train -h                    train word vectors")
 		fmt.Fprintln(flag.CommandLine.Output(), "       faro similar -h                  find the nearest words")
+		fmt.Fprintln(flag.CommandLine.Output(), "       faro bench -h                    measure latency and recall on SIFT")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 	// A mistyped subcommand ends up here; refuse it instead of serving.
 	if flag.NArg() > 0 {
-		log.Fatalf("unknown command %q (want train, similar, or no command to serve)", flag.Arg(0))
+		log.Fatalf("unknown command %q (want train, similar, bench, or no command to serve)", flag.Arg(0))
 	}
 
 	col, err := core.NewCollection(*dim)
