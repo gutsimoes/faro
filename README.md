@@ -2,7 +2,7 @@
 
 **Vector search with a good nose.**
 
-Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics, and a small HTTP API to insert and search vectors. It also trains its own word vectors with word2vec, so there is something meaningful to search, and has an HNSW index for approximate search. On-disk persistence is planned.
+Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics, and a small HTTP API to insert and search vectors. It also trains its own word vectors with word2vec, so there is something meaningful to search, and has an HNSW index for approximate search.
 
 > **Status:** early development. Not production-ready. APIs and file formats will change.
 
@@ -51,9 +51,7 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 - HNSW index for approximate search, with recall and latency measured against exact search on word vectors
 - `faro bench`: latency, QPS and recall@k on SIFT, checked against its published ground truth
 - Simple HTTP API to insert and query vectors
-
-**Core, planned**
-- On-disk persistence
+- Binary snapshot of a collection to disk (`Save`/`Load` in `core/persist.go`), not yet used by the CLI or the server
 
 **Stretch**
 - Documentation site about the project and its development
