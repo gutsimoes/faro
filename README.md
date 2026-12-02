@@ -1,8 +1,8 @@
-# Faro
+I’ll update the startup precedence: an existing snapshot wins (even if -vectors is also passed); if the snapshot is missing, load -vectors when supplied and save that collection on shutdown. Corrupt snapshots will still fail withou# Faro
 
 **Vector search with a good nose.**
 
-Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics, and a small HTTP API to insert and search vectors. It also trains its own word vectors with word2vec, so there is something meaningful to search, has an HNSW index for approximate search, and supports opt-in binary snapshots for the HTTP server.
+Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics, and a small HTTP API to insert and search vectors. It also trains its own word vectors with word2vec, so there is something meaningful to search, and has an HNSW index for approximate search.
 
 > **Status:** early development. Not production-ready. APIs and file formats will change.
 

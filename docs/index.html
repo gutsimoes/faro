@@ -115,7 +115,7 @@
   </div>
   <div class="cols-2">
     <p>A busca <strong>exata</strong> calcula a distância até todos os vetores e devolve os <em>k</em> menores. Ela acha os vizinhos de verdade (a menos de empates), mas o custo cresce com o tamanho da coleção.</p>
-    <p>Um índice <strong>aproximado</strong>, como o HNSW, responde bem mais rápido e às vezes perde um vizinho verdadeiro. O Faro implementa os dois e mede essa troca: que fração dos vizinhos verdadeiros a busca encontra (o <em>recall</em>) e quanto tempo cada consulta leva (a latência). Os vetores ficam só em memória. Persistência em disco está planejada.</p>
+    <p>Um índice <strong>aproximado</strong>, como o HNSW, responde bem mais rápido e às vezes perde um vizinho verdadeiro. O Faro implementa os dois e mede essa troca: que fração dos vizinhos verdadeiros a busca encontra (o <em>recall</em>) e quanto tempo cada consulta leva (a latência). O servidor mantém os vetores em memória, e o pacote <code>core</code> já sabe gravar a coleção num arquivo e lê-la de volta.</p>
   </div>
 </section>
 
@@ -259,12 +259,12 @@ func clock() int64 { return int64(time.Since(clockBase)) }
     </svg>
   </figure>
   <dl class="pkgs">
-    <dt><code>core</code></dt><dd><code>Collection</code> com os vetores num bloco contíguo de <code>float32</code>, as métricas, <code>Search</code>, <code>SearchParallel</code>, <code>SearchByID</code> e o top-k com heap.</dd>
+    <dt><code>core</code></dt><dd><code>Collection</code> com os vetores num bloco contíguo de <code>float32</code>, as métricas, <code>Search</code>, <code>SearchParallel</code>, <code>SearchByID</code> e o top-k com heap. <code>Save</code> e <code>Load</code> gravam e leem um snapshot binário: <code>FARO</code>, versão, dimensão e contagem, os IDs, os <code>float32</code> e <code>FARO</code> de novo. A leitura recusa versão desconhecida, ID repetido, NaN ou infinito e bytes sobrando. <code>SaveFile</code> e <code>LoadFile</code> fazem o mesmo com arquivos <code>.faro</code>; o servidor e a CLI ainda não usam.</dd>
     <dt><code>dataset</code></dt><dd>Carrega word vectors em texto (word2vec, GloVe, fastText) e lê os arquivos <code>.fvecs</code>/<code>.ivecs</code> do SIFT.</dd>
     <dt><code>hnsw</code></dt><dd>Índice HNSW para busca aproximada. A mesma seed e a mesma ordem de inserção dão o mesmo grafo.</dd>
     <dt><code>word2vec</code></dt><dd>Treino skip-gram com amostragem negativa, em paralelo e reproduzível.</dd>
-    <dt><code>server</code></dt><dd>API HTTP: <code>POST /vectors</code>, <code>POST /search</code> e <code>GET /health</code>.</dd>
-    <dt><code>cmd/faro</code></dt><dd>A CLI: <code>train</code>, <code>similar</code>, <code>bench</code>, e sem subcomando sobe o servidor.</dd>
+    <dt><code>server</code></dt><dd>API HTTP: <code>POST /vectors</code>, <code>GET /vectors/{id}</code>, <code>POST /search</code> com <code>vector</code> ou <code>id</code> e <code>GET /health</code>. ID desconhecido dá <code>404</code>.</dd>
+    <dt><code>cmd/faro</code></dt><dd>A CLI: <code>train</code>, <code>similar</code>, <code>bench</code>, e sem subcomando sobe o servidor, vazio ou com um arquivo de vetores (<code>-vectors</code>, <code>-limit</code>).</dd>
     <dt><code>cmd/sitedata</code></dt><dd>Gera o JSON da demonstração desta página (usa <code>core</code> e <code>dataset</code>).</dd>
   </dl>
 </section>
@@ -424,6 +424,9 @@ go run ./cmd/sitedata -vectors data/vectors.txt -out docs/neighbors.json</code><
         <li><time datetime="2026-12-01">01 dez</time><p>Top-k limitado com heap no <code>Search</code> (PR #21, fecha #8).</p><p class="who">João Gabriel</p></li>
         <li><time datetime="2026-12-01">01 dez</time><p>Endpoints HTTP <code>POST /vectors</code> e <code>POST /search</code>, quick start no README (PR #22, fecha #9).</p><p class="who">Arthur</p></li>
         <li><time datetime="2026-12-01">01 dez</time><p><code>faro bench</code> no SIFT com latência, QPS e recall@k (PR #23, fecha #11).</p><p class="who">João Gabriel</p></li>
+        <li><time datetime="2026-12-01">01 dez</time><p>Snapshot binário da coleção: <code>Save</code>, <code>Load</code>, <code>SaveFile</code> e <code>LoadFile</code>, com validação na leitura (PR #30).</p><p class="who">João Filipe</p></li>
+        <li><time datetime="2026-12-01">01 dez</time><p>Este site, no GitHub Pages (PR #31, fecha #24).</p><p class="who">João Gabriel</p></li>
+        <li><time datetime="2026-12-01">01 dez</time><p>Servidor sobe com word vectors (<code>-vectors</code>, <code>-limit</code>), <code>GET /vectors/{id}</code>, <code>POST /search</code> com <code>id</code> e <code>ErrNotFound</code> no <code>SearchByID</code> (PR #33).</p><p class="who">Arthur</p></li>
       </ol>
     </div>
   </div>
@@ -432,7 +435,8 @@ go run ./cmd/sitedata -vectors data/vectors.txt -out docs/neighbors.json</code><
     <ul>
       <li><strong>Gustavo Ramos Simões</strong> (<a href="https://github.com/gutsimoes">gutsimoes</a>): repositório, esqueleto e CI, <code>Collection</code> e distância L2, health check, métrica como parâmetro, carregador de word vectors que pula linhas malformadas e revisão do <code>docs/datasets.md</code>.</li>
       <li><strong>João Victor Cavallin</strong> (<a href="https://github.com/Cavallin021">Cavallin021</a>): busca paralela, <code>Collection.Get</code> (vetor guardado por ID) e as métricas cosseno e produto escalar.</li>
-      <li><strong>Arthur Soares Magalhães Freire</strong> (<a href="https://github.com/R2JustWind">R2JustWind</a>): API HTTP (<code>POST /vectors</code>, <code>POST /search</code>, a coleção injetada no servidor), quick start do README e o <code>docs/datasets.md</code>.</li>
+      <li><strong>Arthur Soares Magalhães Freire</strong> (<a href="https://github.com/R2JustWind">R2JustWind</a>): API HTTP (<code>POST /vectors</code>, <code>GET /vectors/{id}</code>, <code>POST /search</code> por vetor ou por ID, a coleção injetada no servidor), servidor que sobe com word vectors, quick start do README e o <code>docs/datasets.md</code>.</li>
+      <li><strong>João Filipe</strong> (<a href="https://github.com/JoFeSte">JoFeSte</a>): snapshot binário da coleção em disco (<code>Save</code>, <code>Load</code>, <code>SaveFile</code>, <code>LoadFile</code>).</li>
       <li><strong>João Gabriel</strong> (<a href="https://github.com/JGlims">JGlims</a>): word2vec, <code>SearchByID</code>, carregador de word vectors (com Gustavo), HNSW, top-k limitado, <code>faro bench</code> e este site.</li>
     </ul>
   </div>
@@ -460,7 +464,12 @@ go run ./cmd/faro bench -data data/siftsmall -queries 0 -k 10 -workers 4 -hnsw
 go run ./cmd/faro -dim 2
 curl -X POST localhost:8080/vectors -d '{"id":"a","vector":[10,0]}'
 curl -X POST localhost:8080/vectors -d '{"id":"b","vector":[1,1]}'
-curl -X POST localhost:8080/search -d '{"vector":[1,0],"k":2,"metric":"l2"}'</code></pre>
+curl -X POST localhost:8080/search -d '{"vector":[1,0],"k":2,"metric":"l2"}'
+
+<span class="c"># ou já com os word vectors carregados</span>
+go run ./cmd/faro -vectors data/vectors.txt -limit 50000
+curl -X POST localhost:8080/search -d '{"id":"king","k":5,"metric":"cosine"}'
+curl localhost:8080/vectors/king</code></pre>
   </div>
 </section>
 
