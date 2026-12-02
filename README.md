@@ -2,7 +2,7 @@
 
 **Vector search with a good nose.**
 
-Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics, and a small HTTP API to insert and search vectors. It also trains its own word vectors with word2vec, so there is something meaningful to search, and has an HNSW index for approximate search. On-disk persistence is planned.
+Faro is a small vector database written in Go, built from scratch to explore how similarity search works under the hood. It currently supports sequential and parallel exact (brute-force) search in memory with L2, cosine, and dot-product metrics, and a small HTTP API to insert and search vectors. It also trains its own word vectors with word2vec, so there is something meaningful to search, has an HNSW index for approximate search, and supports opt-in binary snapshots for the HTTP server.
 
 > **Status:** early development. Not production-ready. APIs and file formats will change.
 
@@ -26,7 +26,13 @@ curl -X POST localhost:8080/search -d '{"vector":[1,0],"k":2,"metric":"l2"}'
 {"results":[{"id":"b","distance":1},{"id":"a","distance":9}]}
 ```
 
-Vectors live in memory only, so they are lost when the server stops.
+Without `--snapshot`, vectors live in memory only and are lost when the server stops. To load and save a binary snapshot, start the server with:
+
+```sh
+go run ./cmd/faro -dim 2 --snapshot data/vectors.faro
+```
+
+An existing snapshot is loaded before the server listens and takes precedence over `-vectors`. If the snapshot is missing, `-vectors` seeds the collection (or the server starts empty) and the snapshot is written atomically when the server receives Ctrl+C or SIGTERM. A corrupt snapshot is an error; Faro will not fall back to the dataset.
 
 To start with word vectors already loaded, pass a word2vec, GloVe or fastText text file. The dimension comes from the file:
 
@@ -51,9 +57,7 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 - HNSW index for approximate search, with recall and latency measured against exact search on word vectors
 - `faro bench`: latency, QPS and recall@k on SIFT, checked against its published ground truth
 - Simple HTTP API to insert and query vectors
-
-**Core, planned**
-- On-disk persistence
+- Opt-in binary snapshots loaded at server startup and saved on shutdown
 
 **Stretch**
 - Documentation site about the project and its development
