@@ -1,4 +1,4 @@
-I’ll update the startup precedence: an existing snapshot wins (even if -vectors is also passed); if the snapshot is missing, load -vectors when supplied and save that collection on shutdown. Corrupt snapshots will still fail withou# Faro
+# Faro
 
 **Vector search with a good nose.**
 
