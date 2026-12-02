@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Faro: banco de vetores em Go</title>
+<meta name="description" content="Faro é um pequeno banco de vetores escrito do zero em Go: busca exata e paralela, índice HNSW, word2vec próprio e benchmarks.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
+</head>
+<body>
+
+<svg class="defs" aria-hidden="true" focusable="false">
+  <!-- Logo: the circle is the lantern, the stem the axis and beam, the V with feet the tower. -->
+  <symbol id="mark" viewBox="0 0 100 124">
+    <g fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter">
+      <path d="M50 3V72"/>
+      <circle cx="50" cy="40" r="19"/>
+      <path d="M50 72 21 116M50 72 79 116M26 108 8 102M74 108 92 102"/>
+    </g>
+  </symbol>
+  <!-- Wordmark: straight geometric letters, as in the sketch. -->
+  <symbol id="wordmark" viewBox="0 0 234 64">
+    <g fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter">
+      <path d="M4 60V4H44M4 30H36"/>
+      <path d="M66 60V4H106V60M66 32H106"/>
+      <path d="M128 60V4H168V32H128M146 32 168 60"/>
+      <path d="M190 4H230V60H190Z"/>
+    </g>
+  </symbol>
+</svg>
+
+<a class="skip" href="#o-que-e">Pular para o conteúdo</a>
+
+<header class="nav">
+  <a class="nav-brand" href="#top" aria-label="Faro, início">
+    <svg class="nav-mark" aria-hidden="true"><use href="#mark"/></svg>
+    <svg class="nav-word" aria-hidden="true"><use href="#wordmark"/></svg>
+  </a>
+  <nav aria-label="Seções">
+    <a href="#o-que-e">O que é</a>
+    <a href="#por-que-go">Por que Go</a>
+    <a href="#hnsw">HNSW</a>
+    <a href="#arquitetura">Arquitetura</a>
+    <a href="#resultados">Resultados</a>
+    <a href="#demo">Demo</a>
+    <a href="#desenvolvimento">Desenvolvimento</a>
+    <a href="#rodar">Como rodar</a>
+  </nav>
+  <button id="theme" class="nav-theme" type="button">tema</button>
+</header>
+
+<section class="hero" id="top">
+  <canvas id="graph" aria-hidden="true"></canvas>
+  <div class="hero-grid">
+    <p class="hero-tag">Um pequeno banco de vetores escrito do zero em Go, para entender como funciona a busca por similaridade.</p>
+    <svg class="hero-mark" id="lantern" aria-hidden="true"><use href="#mark"/></svg>
+    <div class="hero-side">
+      <p>Busca exata e aproximada, vetores de palavras treinados pelo próprio projeto, uma API HTTP e benchmarks num conjunto de dados público. Só a biblioteca padrão do Go.</p>
+      <p class="hero-links">
+        <a class="arrow" href="#demo">Testar a demo</a>
+        <a class="arrow" href="https://github.com/gutsimoes/faro">Código no GitHub</a>
+      </p>
+      <p class="fine">Licença MIT. Em desenvolvimento, não é para produção.</p>
+    </div>
+    <h1 class="hero-word"><span class="sr-only">Faro</span><svg aria-hidden="true"><use href="#wordmark"/></svg></h1>
+  </div>
+</section>
+
+<main>
+
+<!-- O que é: a big statement, then steps that assemble the diagram on the right. -->
+<section id="o-que-e" class="s-what">
+  <h2 class="statement">
+    <span class="line">Busca comum procura</span>
+    <span class="line">texto igual.</span>
+    <span class="line lit">Busca por similaridade</span>
+    <span class="line lit">procura coisas parecidas.</span>
+  </h2>
+  <div class="story">
+    <div class="steps">
+      <div class="step" data-stage="1">
+        <p class="step-n">Palavra</p>
+        <p>Mesmo que não tenham nenhuma palavra em comum. Para isso, cada item vira um <strong>vetor</strong>: uma lista de números.</p>
+      </div>
+      <div class="step" data-stage="2">
+        <p class="step-n">Vetor</p>
+        <p>Uma palavra, uma imagem ou um trecho de texto vira um ponto num espaço de dezenas ou centenas de dimensões (aqui, 100 para palavras e 128 para os descritores SIFT).</p>
+      </div>
+      <div class="step" data-stage="3">
+        <p class="step-n">Espaço</p>
+        <p>Itens parecidos ficam perto uns dos outros. Buscar “o que é parecido com X” vira buscar os <em>k</em> pontos mais próximos de X.</p>
+      </div>
+      <div class="step" data-stage="4">
+        <p class="step-n">Vizinhos</p>
+        <p>“Próximo” depende da métrica. O Faro tem três, escolhidas a cada busca:</p>
+        <table class="plain">
+          <thead><tr><th>Nome</th><th>Distância</th></tr></thead>
+          <tbody>
+            <tr><td><code>l2</code></td><td>Distância euclidiana</td></tr>
+            <tr><td><code>cosine</code></td><td>Um menos a similaridade de cosseno</td></tr>
+            <tr><td><code>dot</code></td><td>Produto escalar com sinal trocado</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <figure class="stage">
+      <svg id="what-svg" viewBox="0 0 400 400" data-stage="1" role="img" aria-label="Uma palavra vira um vetor, o vetor vira um ponto no espaço, e a busca acha os vizinhos mais próximos"></svg>
+      <figcaption>Primeiros valores do vetor de <code>king</code> e seus vizinhos reais nos vetores do Faro. As posições no plano são ilustrativas.</figcaption>
+    </figure>
+  </div>
+  <div class="cols-2">
+    <p>A busca <strong>exata</strong> calcula a distância até todos os vetores e devolve os <em>k</em> menores. Ela acha os vizinhos de verdade (a menos de empates), mas o custo cresce com o tamanho da coleção.</p>
+    <p>Um índice <strong>aproximado</strong>, como o HNSW, responde bem mais rápido e às vezes perde um vizinho verdadeiro. O Faro implementa os dois e mede essa troca: que fração dos vizinhos verdadeiros a busca encontra (o <em>recall</em>) e quanto tempo cada consulta leva (a latência). Os vetores ficam só em memória. Persistência em disco está planejada.</p>
+  </div>
+</section>
+
+<!-- Por que Go: text on the left, the code for the current step pinned on the right. -->
+<section id="por-que-go" class="s-go">
+  <h2 class="title">Por que Go</h2>
+  <div class="go-layout">
+    <div class="go-steps">
+      <article class="go-step" data-code="0">
+        <h3>Goroutines e channels na busca paralela</h3>
+        <p><code>SearchParallel</code> divide a coleção em blocos, uma goroutine por bloco. Cada uma manda seus <em>k</em> melhores por um channel, e quem chamou junta os candidatos. A coleção fica sob trava de leitura até todas as goroutines responderem, mesmo se a busca for cancelada.</p>
+        <pre class="code"><code><span class="c">// core/search_parallel.go</span>
+candidates := make(chan []Result, workers)
+start := 0
+for i := range workers {
+	end := start + (count-start)/(workers-i)
+	go func(start, end int) {
+		candidates &lt;- c.scanCandidates(ctx, query, k, start, end, metric)
+	}(start, end)
+	start = end
+}
+
+<span class="c">// Drain all workers before unlocking the collection, even on cancellation.</span>
+var combined []Result
+for range workers {
+	combined = append(combined, (&lt;-candidates)...)
+}</code></pre>
+      </article>
+      <article class="go-step" data-code="1">
+        <h3>word2vec em rodadas, sem data race</h3>
+        <p>O word2vec original deixa as threads escreverem nos mesmos pesos sem trava (Hogwild). Isso é uma data race, que o <code>go test -race</code> acusa, e duas execuções podem dar vetores diferentes. O Faro treina em rodadas: até 8 fatias do corpus treinam em paralelo sobre cópias privadas das linhas que usam, e depois cada worker soma as mudanças na sua própria faixa de linhas, na ordem das fatias.</p>
+        <p><code>go test -race</code> passa, e <code>TestTrainIsDeterministic</code> confere que 1, 2, 3 e 8 workers dão vetores idênticos bit a bit. O custo: as fatias leem pesos de até uma rodada atrás, então as rodadas precisam ser pequenas.</p>
+        <pre class="code"><code><span class="c">// word2vec/train.go</span>
+t.parallel(len(round), func(i int) {
+	round[i].train(t, first+i, epoch)
+})
+<span class="c">// Each worker merges its own range of rows, so no two write the same row.</span>
+t.parallel(cfg.Workers, func(w int) {
+	lo, hi := w*vocab/cfg.Workers, (w+1)*vocab/cfg.Workers
+	for _, state := range round {
+		state.input.addDeltas(lo, hi)
+		state.output.addDeltas(lo, hi)
+	}
+})</code></pre>
+      </article>
+      <article class="go-step" data-code="2">
+        <h3>RWMutex no HNSW</h3>
+        <p>Várias buscas podem rodar ao mesmo tempo com trava de leitura; uma inserção trava o índice inteiro.</p>
+        <pre class="code"><code><span class="c">// hnsw/hnsw.go</span>
+<span class="c">// Index is an HNSW graph. Searches can run concurrently; Insert locks the whole index.</span>
+type Index struct {
+	mu     sync.RWMutex
+	...
+}
+
+func (ix *Index) Search(query []float32, k int) ([]core.Result, error) {
+	...
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.search(query, k), nil
+}</code></pre>
+      </article>
+      <article class="go-step" data-code="3">
+        <h3>Só a biblioteca padrão</h3>
+        <p>O <code>go.mod</code> não tem nenhum <code>require</code>. Servidor HTTP, JSON, heaps, números aleatórios com seed e leitura dos arquivos binários do SIFT vêm da biblioteca padrão.</p>
+        <pre class="code"><code><span class="c">// go.mod</span>
+module github.com/gutsimoes/faro
+
+go 1.27.1</code></pre>
+      </article>
+      <article class="go-step" data-code="4">
+        <h3>Build tags no relógio</h3>
+        <p>No Windows onde o benchmark rodou, <code>time.Now</code> avançava em saltos de cerca de 0.5 ms ou mais, enquanto uma consulta HNSW no siftsmall leva 0.149 ms. A latência por consulta passou a vir do <code>QueryPerformanceCounter</code> no Windows. Nos outros sistemas, uma build tag escolhe a versão com <code>time</code>. O arquivo <code>clock_windows.go</code> não precisa de tag: o sufixo <code>_windows</code> no nome já restringe ao Windows.</p>
+        <pre class="code"><code><span class="c">// cmd/faro/clock_other.go</span>
+<span class="c">//go:build !windows</span>
+
+package main
+
+import "time"
+
+var clockBase = time.Now()
+
+<span class="c">// clock returns a monotonic reading for sinceClock.</span>
+func clock() int64 { return int64(time.Since(clockBase)) }
+...</code></pre>
+      </article>
+    </div>
+    <div class="code-stage" aria-hidden="true"></div>
+  </div>
+</section>
+
+<!-- HNSW: the layers of the graph, with a query descending as the page scrolls. -->
+<section id="hnsw" class="s-hnsw">
+  <div class="hnsw-text">
+    <h2 class="title">HNSW</h2>
+    <p class="big">Um grafo em camadas que leva a busca até a região certa sem olhar todos os vetores.</p>
+    <p>Todo vetor é um nó na camada 0, e cada camada acima guarda cerca de 1/M dos nós da camada de baixo. A busca anda de forma gulosa pelas camadas de cima e, na camada 0, mantém os <code>efSearch</code> melhores candidatos. A resposta é aproximada, então um vizinho verdadeiro pode escapar.</p>
+    <dl class="params">
+      <dt><code>M</code></dt><dd>até M ligações por nó, 2·M na camada 0; padrão 16</dd>
+      <dt><code>EfConstruction</code></dt><dd>candidatos ao inserir; padrão 200</dd>
+      <dt><code>EfSearch</code></dt><dd>candidatos ao buscar; padrão 64</dd>
+      <dt><code>Seed</code></dt><dd>a mesma seed e a mesma ordem de inserção dão o mesmo grafo</dd>
+    </dl>
+    <p>Buscas rodam em paralelo sob trava de leitura; <code>Insert</code> trava o índice inteiro. <code>faro similar -index hnsw</code> responde com o índice em vez da busca exata.</p>
+  </div>
+  <figure class="hnsw-stage">
+    <svg id="hnsw-svg" viewBox="0 0 520 560" role="img" aria-label="Três camadas do grafo HNSW; a consulta entra no topo e desce até a camada 0"></svg>
+    <figcaption>Esquema ilustrativo com três camadas, não os dados reais. Role para a consulta descer.</figcaption>
+  </figure>
+</section>
+
+<section id="arquitetura" class="s-arch">
+  <h2 class="title">Arquitetura</h2>
+  <p class="lede">Cada seta aponta para o pacote importado. Todos os outros pacotes, exceto <code>word2vec</code>, dependem de <code>core</code>. <code>word2vec</code> não importa nenhum pacote do projeto e se liga ao resto pelo arquivo de vetores que escreve (seta tracejada), lido por <code>dataset</code>.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 640 330" role="img" aria-labelledby="arch-title">
+      <title id="arch-title">Dependências entre os pacotes do Faro</title>
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" class="ah"/>
+        </marker>
+      </defs>
+      <g class="box main"><rect x="200" y="10" width="240" height="44"/><text x="320" y="37">cmd/faro</text></g>
+      <g class="box"><rect x="10" y="130" width="130" height="44"/><text x="75" y="157">server</text></g>
+      <g class="box"><rect x="170" y="130" width="130" height="44"/><text x="235" y="157">hnsw</text></g>
+      <g class="box"><rect x="340" y="130" width="130" height="44"/><text x="405" y="157">dataset</text></g>
+      <g class="box"><rect x="500" y="130" width="130" height="44"/><text x="565" y="157">word2vec</text></g>
+      <g class="box core"><rect x="170" y="260" width="300" height="50"/><text x="320" y="290">core</text></g>
+      <g class="edges">
+        <line x1="230" y1="54" x2="90" y2="127"/>
+        <line x1="280" y1="54" x2="240" y2="127"/>
+        <line x1="320" y1="54" x2="320" y2="257"/>
+        <line x1="360" y1="54" x2="400" y2="127"/>
+        <line x1="410" y1="54" x2="550" y2="127"/>
+        <line x1="90" y1="174" x2="210" y2="257"/>
+        <line x1="250" y1="174" x2="285" y2="257"/>
+        <line x1="390" y1="174" x2="355" y2="257"/>
+      </g>
+      <path class="file" d="M565,174 C565,225 500,225 473,170"/>
+      <text class="lbl" x="565" y="240">vectors.txt</text>
+    </svg>
+  </figure>
+  <dl class="pkgs">
+    <dt><code>core</code></dt><dd><code>Collection</code> com os vetores num bloco contíguo de <code>float32</code>, as métricas, <code>Search</code>, <code>SearchParallel</code>, <code>SearchByID</code> e o top-k com heap.</dd>
+    <dt><code>dataset</code></dt><dd>Carrega word vectors em texto (word2vec, GloVe, fastText) e lê os arquivos <code>.fvecs</code>/<code>.ivecs</code> do SIFT.</dd>
+    <dt><code>hnsw</code></dt><dd>Índice HNSW para busca aproximada. A mesma seed e a mesma ordem de inserção dão o mesmo grafo.</dd>
+    <dt><code>word2vec</code></dt><dd>Treino skip-gram com amostragem negativa, em paralelo e reproduzível.</dd>
+    <dt><code>server</code></dt><dd>API HTTP: <code>POST /vectors</code>, <code>POST /search</code> e <code>GET /health</code>.</dd>
+    <dt><code>cmd/faro</code></dt><dd>A CLI: <code>train</code>, <code>similar</code>, <code>bench</code>, e sem subcomando sobe o servidor.</dd>
+    <dt><code>cmd/sitedata</code></dt><dd>Gera o JSON da demonstração desta página (usa <code>core</code> e <code>dataset</code>).</dd>
+  </dl>
+</section>
+
+<section id="resultados" class="s-results">
+  <h2 class="title">Resultados</h2>
+  <p class="lede">Números copiados do README. Cada gráfico diz em que máquina rodou, e a tabela completa fica logo abaixo dele. Speedup é quantas vezes mais rápido que a referência.</p>
+
+  <div class="figures">
+    <div class="figure"><p class="display" data-count="31" data-dec="0" data-suffix="×">31×</p><p class="fig-t">HNSW contra busca exata</p><p class="fig-d">9.69 ms → 313.7 µs por consulta, com recall@10 de 0.980 (efSearch=64)</p></div>
+    <div class="figure"><p class="display" data-count="3.17" data-dec="2" data-suffix="×">3.17×</p><p class="fig-t">treino do word2vec com 8 workers</p><p class="fig-d">26.19 s → 8.25 s por época, com vetores idênticos bit a bit</p></div>
+    <div class="figure"><p class="display" data-count="12.51" data-dec="2" data-suffix="×">12.51×</p><p class="fig-t">top-k limitado com heap</p><p class="fig-d">1,782.7 → 142.5 µs com 10,000 vetores de 16 dimensões</p></div>
+    <div class="figure"><p class="display" data-count="0.9994" data-dec="4" data-suffix="">0.9994</p><p class="fig-t">recall da busca exata no SIFT1M</p><p class="fig-d">os 6 vizinhos que faltam são empates de distância</p></div>
+  </div>
+
+  <div class="charts">
+    <article class="chart-block">
+      <h3>HNSW contra busca exata</h3>
+      <p>Nos vetores do word2vec (71,290 palavras, 100 dimensões, cosseno), 1,000 palavras sorteadas com seed fixa, <code>k=10</code>. Mediana de três no Windows 11, Go 1.27.4, i7-1165G7. Recall é a fração do top 10 exato que o HNSW também devolveu. Construir o índice levou 52.0 s.</p>
+      <figure class="chart" data-table="t-hnsw" data-label="0" data-value="3" data-note="2" data-lit="2" data-title="Speedup sobre a busca exata · rótulo: recall@10"></figure>
+      <details><summary>Tabela completa</summary>
+      <div class="scroll"><table class="num" id="t-hnsw">
+        <thead><tr><th class="l">Busca</th><th>Tempo por consulta</th><th>Recall@10</th><th>Speedup</th></tr></thead>
+        <tbody>
+          <tr><td class="l">Exata (<code>SearchByID</code> sequencial)</td><td>9.69 ms</td><td>referência</td><td>1×</td></tr>
+          <tr><td class="l">HNSW, efSearch=16</td><td>116.7 µs</td><td>0.912</td><td>83×</td></tr>
+          <tr><td class="l">HNSW, efSearch=64</td><td>313.7 µs</td><td>0.980</td><td>31×</td></tr>
+          <tr><td class="l">HNSW, efSearch=256</td><td>885.5 µs</td><td>0.996</td><td>11×</td></tr>
+        </tbody>
+      </table></div></details>
+    </article>
+
+    <article class="chart-block">
+      <h3>Treino do word2vec</h3>
+      <p>Uma época nos primeiros 10 MB do text8, mediana de cinco execuções no Windows 11, Go 1.27.4, i7-1165G7 (4 núcleos, 8 threads). No text8 inteiro, com os padrões (100 dimensões, 5 épocas, 8 workers), o treino levou 7 min 58 s. Os vetores acertam 4,727 das 12,268 analogias do conjunto de teste do word2vec original (38.5%), perguntas como “<em>king</em> está para <em>man</em> assim como ? está para <em>woman</em>”, limitadas às 30,000 palavras mais frequentes. O script de avaliação não está no repositório.</p>
+      <figure class="chart" data-table="t-w2v" data-label="0" data-label-prefix="workers: " data-value="1" data-lit="3" data-title="Tempo por época · menor é melhor"></figure>
+      <details><summary>Tabela completa</summary>
+      <div class="scroll"><table class="num" id="t-w2v">
+        <thead><tr><th>Workers</th><th>Tempo</th><th>Palavras/s</th><th>Speedup</th></tr></thead>
+        <tbody>
+          <tr><td>1</td><td>26.19 s</td><td>62,018</td><td>1.00×</td></tr>
+          <tr><td>2</td><td>14.94 s</td><td>108,698</td><td>1.75×</td></tr>
+          <tr><td>4</td><td>11.10 s</td><td>146,390</td><td>2.36×</td></tr>
+          <tr><td>8</td><td>8.25 s</td><td>196,825</td><td>3.17×</td></tr>
+        </tbody>
+      </table></div></details>
+    </article>
+
+    <article class="chart-block">
+      <h3>Busca exata: sequencial e paralela</h3>
+      <p>Mediana de três execuções em Linux amd64, Go 1.27.1, AMD Ryzen 7 7735HS. Microssegundos por consulta, <code>k=10</code>, <code>-cpu=4</code>. Speedup é o tempo sequencial dividido pelo tempo com 4 workers. Medido antes do top-k limitado. Com 100 vetores a busca sequencial foi mais rápida. Com 10,000 vetores e 128 dimensões, 4 workers levaram a consulta de 2.33 ms para 0.86 ms.</p>
+      <figure class="chart" data-table="t-par" data-row="5" data-cols="2,3,4,5" data-title="10,000 vetores, 128 dimensões · µs por consulta"></figure>
+      <details><summary>Tabela completa</summary>
+      <div class="scroll"><table class="num" id="t-par">
+        <thead><tr><th>Vetores</th><th>Dimensões</th><th>Sequencial</th><th>1 worker</th><th>2 workers</th><th>4 workers</th><th>Speedup</th></tr></thead>
+        <tbody>
+          <tr><td>100</td><td>16</td><td>7.8</td><td>14.4</td><td>15.0</td><td>19.0</td><td>0.41×</td></tr>
+          <tr><td>100</td><td>128</td><td>14.8</td><td>21.7</td><td>22.3</td><td>24.4</td><td>0.61×</td></tr>
+          <tr><td>1,000</td><td>16</td><td>108.2</td><td>123.0</td><td>94.5</td><td>78.4</td><td>1.38×</td></tr>
+          <tr><td>1,000</td><td>128</td><td>184.6</td><td>205.2</td><td>153.7</td><td>111.4</td><td>1.66×</td></tr>
+          <tr><td>10,000</td><td>16</td><td>1,575.8</td><td>1,620.9</td><td>1,072.9</td><td>615.4</td><td>2.56×</td></tr>
+          <tr><td>10,000</td><td>128</td><td>2,331.8</td><td>2,294.5</td><td>1,734.2</td><td>857.3</td><td>2.72×</td></tr>
+        </tbody>
+      </table></div></details>
+    </article>
+
+    <article class="chart-block">
+      <h3>Top-k limitado</h3>
+      <p>Antes, a busca calculava todas as distâncias, ordenava e ficava com <em>k</em>. Agora mantém só os <em>k</em> melhores num heap enquanto percorre. Mesma máquina para antes e depois: Windows 11, Go 1.27.4, Intel Core i7-1165G7, mediana de três. Microssegundos por consulta.</p>
+      <figure class="chart" data-table="t-topk" data-pair="3,4" data-label="0,1,2" data-title="Antes e depois · µs por consulta"></figure>
+      <details><summary>Tabela completa</summary>
+      <div class="scroll"><table class="num" id="t-topk">
+        <thead><tr><th>Vetores</th><th>Dimensões</th><th class="l">Busca</th><th>Antes</th><th>Depois</th><th>Speedup</th><th class="l">Alocações</th></tr></thead>
+        <tbody>
+          <tr><td>1,000</td><td>128</td><td class="l">Sequencial</td><td>222.9</td><td>108.2</td><td>2.06×</td><td class="l">4 → 1</td></tr>
+          <tr><td>10,000</td><td>16</td><td class="l">Sequencial</td><td>1,782.7</td><td>142.5</td><td>12.51×</td><td class="l">4 → 1</td></tr>
+          <tr><td>10,000</td><td>128</td><td class="l">Sequencial</td><td>2,744.4</td><td>1,074.8</td><td>2.55×</td><td class="l">4 → 1</td></tr>
+          <tr><td>10,000</td><td>128</td><td class="l">4 workers</td><td>1,010.6</td><td>416.5</td><td>2.43×</td><td class="l">32 → 18</td></tr>
+        </tbody>
+      </table></div></details>
+    </article>
+
+    <article class="chart-block wide">
+      <h3>SIFT: latência e recall contra o ground truth</h3>
+      <p><code>faro bench</code> roda as consultas de um dataset <a href="http://corpus-texmex.irisa.fr/">TEXMEX</a> (descritores SIFT de 128 dimensões, L2) e compara com o ground truth publicado. Mediana de três no Windows 11, Go 1.27.4, i7-1165G7, <code>k=10</code>, 4 workers. A busca exata no SIFT1M perdeu 6 dos 10,000 vizinhos verdadeiros. Os seis são empates: os valores do SIFT são inteiros, e cada vetor devolvido tem exatamente a mesma distância ao quadrado que o vizinho que substituiu. O Faro desempata pelo ID, e o ground truth desempatou de outro jeito.</p>
+      <figure class="chart" data-table="t-sift" data-label="0,1" data-value="4" data-note="5" data-lit="2" data-title="Consultas por segundo · rótulo: recall@10"></figure>
+      <details><summary>Tabela completa</summary>
+      <div class="scroll"><table class="num" id="t-sift">
+        <thead><tr><th class="l">Dataset</th><th class="l">Busca</th><th>p50</th><th>p95</th><th>QPS</th><th>Recall@10</th></tr></thead>
+        <tbody>
+          <tr><td class="l">siftsmall (10k, 100 consultas)</td><td class="l">Exata, sequencial</td><td>0.978 ms</td><td>1.083 ms</td><td>1,014.8</td><td>1.0000</td></tr>
+          <tr><td class="l">siftsmall (10k, 100 consultas)</td><td class="l">Exata, 4 workers</td><td>0.473 ms</td><td>0.555 ms</td><td>2,095.6</td><td>1.0000</td></tr>
+          <tr><td class="l">siftsmall (10k, 100 consultas)</td><td class="l">HNSW, efSearch=64</td><td>0.149 ms</td><td>0.184 ms</td><td>6,889.5</td><td>0.9960</td></tr>
+          <tr><td class="l">SIFT1M (1M, 1,000 consultas)</td><td class="l">Exata, sequencial</td><td>105.359 ms</td><td>125.309 ms</td><td>9.3</td><td>0.9994</td></tr>
+          <tr><td class="l">SIFT1M (1M, 1,000 consultas)</td><td class="l">Exata, 4 workers</td><td>37.827 ms</td><td>48.625 ms</td><td>25.1</td><td>0.9994</td></tr>
+        </tbody>
+      </table></div></details>
+    </article>
+  </div>
+</section>
+
+<section id="demo" class="s-demo">
+  <div class="expand-panel">
+    <div class="demo-grid">
+      <div class="demo-main">
+        <h2 class="title">Demonstração</h2>
+        <p>Digite ou escolha uma palavra para ver as 10 mais parecidas, pelos vetores que o Faro treinou no text8, um corpus em inglês.</p>
+        <form id="demo-form" class="demo-form" autocomplete="off" role="search">
+          <label for="word" class="sr-only">Palavra</label>
+          <input id="word" name="word" list="words" placeholder="king" spellcheck="false" autocapitalize="none" autocorrect="off">
+          <button type="submit">Buscar</button>
+          <datalist id="words"></datalist>
+        </form>
+        <p class="examples"><span>Experimente</span>
+          <button type="button" class="ex">king</button>
+          <button type="button" class="ex">france</button>
+          <button type="button" class="ex">computer</button>
+          <button type="button" class="ex">brazil</button>
+          <button type="button" class="ex">music</button>
+          <button type="button" class="ex">water</button>
+        </p>
+        <p id="status" class="sr-only" role="status"></p>
+        <div id="result"><p class="muted">Carregando os vizinhos…</p></div>
+      </div>
+      <figure class="radial">
+        <svg id="radial" viewBox="0 0 420 420" aria-hidden="true"></svg>
+        <figcaption>Quanto mais perto do centro, mais parecida. Os ângulos só separam os rótulos.</figcaption>
+      </figure>
+    </div>
+    <details class="how">
+      <summary>Como estes resultados foram gerados</summary>
+      <p>Não há servidor por trás desta página. Os vizinhos foram pré-calculados com o código do próprio Faro e salvos em <a href="neighbors.json"><code>neighbors.json</code></a>:</p>
+      <pre class="code"><code>go run ./cmd/faro train -corpus data/text8 -out data/vectors.txt
+go run ./cmd/sitedata -vectors data/vectors.txt -out docs/neighbors.json</code></pre>
+      <p><code>cmd/sitedata</code> carrega os 71,290 vetores com <code>dataset.LoadWithOptions</code> em modo estrito e, para cada uma das 3,000 palavras mais frequentes, faz uma busca exata por cosseno (<code>SearchByID</code> com <code>core.CosineDistance</code>) em todo o vocabulário. O número mostrado é a similaridade de cosseno, arredondada para 3 casas. Rodar de novo com o mesmo <code>vectors.txt</code> gera o mesmo arquivo, byte a byte.</p>
+    </details>
+  </div>
+</section>
+
+<section id="desenvolvimento" class="s-dev">
+  <div class="dev-pin">
+    <div class="dev-head">
+      <h2 class="title">Como foi o desenvolvimento</h2>
+      <p>Montado a partir do histórico do git e dos pull requests. Datas de merge (ou do commit, no que entrou direto na main), todas em 2026.</p>
+    </div>
+    <div class="track-wrap">
+      <ol class="timeline">
+        <li><time datetime="2026-09-30">30 set</time><p>Repositório criado, README com os objetivos.</p><p class="who">Gustavo</p></li>
+        <li><time datetime="2026-10-05">05 out</time><p>Esqueleto em Go (PR #1) e workflow de CI.</p><p class="who">Gustavo</p></li>
+        <li><time datetime="2026-11-22">22 nov</time><p>Estrutura do projeto, distância L2, <code>Collection</code> com <code>float32</code> contíguo e health check (PR #3, fecha #2).</p><p class="who">Gustavo</p></li>
+        <li><time datetime="2026-11-28">28 nov</time><p>Busca paralela e benchmark contra a sequencial (PR #14).</p><p class="who">João Victor</p></li>
+        <li><time datetime="2026-11-30">30 nov</time><p><code>Collection.Get</code> (vetor guardado por ID) e as distâncias cosseno e produto escalar (PR #16, fecha #4 e #7).</p><p class="who">João Victor e Gustavo</p></li>
+        <li><time datetime="2026-11-30">30 nov</time><p>Métrica como parâmetro obrigatório da busca (PR #17, fecha #5).</p><p class="who">Gustavo</p></li>
+        <li><time datetime="2026-12-01">01 dez</time><p>word2vec próprio treinado em paralelo e de forma determinística, leitura de vetores em texto, subcomandos <code>train</code> e <code>similar</code>, busca a partir de um ID (PR #15, fecha #6).</p><p class="who">João Gabriel</p></li>
+        <li><time datetime="2026-12-01">01 dez</time><p>Carregador de word vectors em <code>dataset</code>, que passa a pular linhas malformadas, com modo estrito opcional, e <code>docs/datasets.md</code> (PR #19).</p><p class="who">Gustavo, com João Gabriel no carregador e Arthur na documentação</p></li>
+        <li><time datetime="2026-12-01">01 dez</time><p>Índice HNSW e <code>faro similar -index hnsw</code> (PR #20, fecha #18).</p><p class="who">João Gabriel</p></li>
+        <li><time datetime="2026-12-01">01 dez</time><p>Top-k limitado com heap no <code>Search</code> (PR #21, fecha #8).</p><p class="who">João Gabriel</p></li>
+        <li><time datetime="2026-12-01">01 dez</time><p>Endpoints HTTP <code>POST /vectors</code> e <code>POST /search</code>, quick start no README (PR #22, fecha #9).</p><p class="who">Arthur</p></li>
+        <li><time datetime="2026-12-01">01 dez</time><p><code>faro bench</code> no SIFT com latência, QPS e recall@k (PR #23, fecha #11).</p><p class="who">João Gabriel</p></li>
+      </ol>
+    </div>
+  </div>
+  <div class="team">
+    <h3>Equipe</h3>
+    <ul>
+      <li><strong>Gustavo Ramos Simões</strong> (<a href="https://github.com/gutsimoes">gutsimoes</a>): repositório, esqueleto e CI, <code>Collection</code> e distância L2, health check, métrica como parâmetro, carregador de word vectors que pula linhas malformadas e revisão do <code>docs/datasets.md</code>.</li>
+      <li><strong>João Victor Cavallin</strong> (<a href="https://github.com/Cavallin021">Cavallin021</a>): busca paralela, <code>Collection.Get</code> (vetor guardado por ID) e as métricas cosseno e produto escalar.</li>
+      <li><strong>Arthur Soares Magalhães Freire</strong> (<a href="https://github.com/R2JustWind">R2JustWind</a>): API HTTP (<code>POST /vectors</code>, <code>POST /search</code>, a coleção injetada no servidor), quick start do README e o <code>docs/datasets.md</code>.</li>
+      <li><strong>João Gabriel</strong> (<a href="https://github.com/JGlims">JGlims</a>): word2vec, <code>SearchByID</code>, carregador de word vectors (com Gustavo), HNSW, top-k limitado, <code>faro bench</code> e este site.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="rodar" class="s-run">
+  <h2 class="title">Como rodar</h2>
+  <div class="run-grid">
+    <p>Precisa do Go 1.27.1 ou mais novo. Os dados ficam em <code>data/</code>, que não vai para o git; o README explica como baixar o text8 e o SIFT. Detalhes, comandos dos benchmarks e limitações estão no <a href="https://github.com/gutsimoes/faro#readme">README</a>.</p>
+    <pre class="code"><code>git clone https://github.com/gutsimoes/faro
+cd faro
+
+<span class="c"># testes, também com o detector de data race</span>
+go test ./...
+go test -race ./...
+
+<span class="c"># treinar word vectors no text8 e buscar vizinhos</span>
+go run ./cmd/faro train -corpus data/text8 -out data/vectors.txt
+go run ./cmd/faro similar -vectors data/vectors.txt -word king,france -k 10
+
+<span class="c"># benchmark no SIFT</span>
+go run ./cmd/faro bench -data data/siftsmall -queries 0 -k 10 -workers 4 -hnsw
+
+<span class="c"># servidor HTTP, com vetores de dimensão 2</span>
+go run ./cmd/faro -dim 2
+curl -X POST localhost:8080/vectors -d '{"id":"a","vector":[10,0]}'
+curl -X POST localhost:8080/vectors -d '{"id":"b","vector":[1,1]}'
+curl -X POST localhost:8080/search -d '{"vector":[1,0],"k":2,"metric":"l2"}'</code></pre>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot">
+  <div class="foot-row">
+    <p>Faro · <a href="https://github.com/gutsimoes/faro">github.com/gutsimoes/faro</a> · MIT</p>
+    <a class="arrow" href="#top">Voltar ao topo</a>
+  </div>
+  <svg class="foot-word" aria-hidden="true"><use href="#wordmark"/></svg>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>
