@@ -1,4 +1,4 @@
-# Faro
+I’ll update the startup precedence: an existing snapshot wins (even if -vectors is also passed); if the snapshot is missing, load -vectors when supplied and save that collection on shutdown. Corrupt snapshots will still fail withou# Faro
 
 **Vector search with a good nose.**
 
@@ -26,7 +26,13 @@ curl -X POST localhost:8080/search -d '{"vector":[1,0],"k":2,"metric":"l2"}'
 {"results":[{"id":"b","distance":1},{"id":"a","distance":9}]}
 ```
 
-Vectors live in memory only, so they are lost when the server stops.
+Without `--snapshot`, vectors live in memory only and are lost when the server stops. To load and save a binary snapshot, start the server with:
+
+```sh
+go run ./cmd/faro -dim 2 --snapshot data/vectors.faro
+```
+
+An existing snapshot is loaded before the server listens and takes precedence over `-vectors`. If the snapshot is missing, `-vectors` seeds the collection (or the server starts empty) and the snapshot is written atomically when the server receives Ctrl+C or SIGTERM. A corrupt snapshot is an error; Faro will not fall back to the dataset.
 
 To start with word vectors already loaded, pass a word2vec, GloVe or fastText text file. The dimension comes from the file:
 
@@ -51,7 +57,7 @@ Most people use vector databases as black boxes. Faro exists to understand and d
 - HNSW index for approximate search, with recall and latency measured against exact search on word vectors
 - `faro bench`: latency, QPS and recall@k on SIFT, checked against its published ground truth
 - Simple HTTP API to insert and query vectors
-- Binary snapshot of a collection to disk (`Save`/`Load` in `core/persist.go`), not yet used by the CLI or the server
+- Opt-in binary snapshots loaded at server startup and saved on shutdown
 
 **Stretch**
 - Documentation site about the project and its development
