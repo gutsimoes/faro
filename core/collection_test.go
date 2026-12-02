@@ -319,3 +319,14 @@ func resultIDs(results []Result) []string {
 	}
 	return ids
 }
+
+func TestSearchByIDMissingReturnsErrNotFound(t *testing.T) {
+	c := newTestCollection(t)
+	if err := c.Insert("a", []float32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := c.SearchByID("missing", 1, L2); !errors.Is(err, ErrNotFound) {
+		t.Errorf("SearchByID(missing): got %v, want ErrNotFound", err)
+	}
+}

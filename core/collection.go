@@ -29,6 +29,9 @@ type Result struct {
 // ErrDuplicateID is returned by Insert when the ID is already stored.
 var ErrDuplicateID = errors.New("id already exists")
 
+// ErrNotFound is returned when an ID is not stored in the collection.
+var ErrNotFound = errors.New("id not found")
+
 func NewCollection(dim int) (*Collection, error) {
 	if dim <= 0 {
 		return nil, fmt.Errorf("dimension must be greater than 0, got %d", dim)
@@ -116,7 +119,7 @@ func (c *Collection) SearchByID(id string, k int, metric Metric) ([]Result, erro
 	index, exists := c.pos[id]
 	if !exists {
 		c.mu.RUnlock()
-		return nil, fmt.Errorf("id %q not found", id)
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, id)
 	}
 	query := c.data[index*c.dim : (index+1)*c.dim]
 	if err := c.validateSearch(query, k, metric); err != nil {
