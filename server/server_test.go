@@ -241,3 +241,68 @@ func TestSearchInfiniteDistance(t *testing.T) {
 		t.Errorf("status = %d, want %d; body = %s", rec.Code, http.StatusInternalServerError, rec.Body)
 	}
 }
+
+func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestGetVector(t *testing.T) {
+	h := newSearchHandler(t)
+
+	rec := get(t, h, "/vectors/b")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body = %s", rec.Code, http.StatusOK, rec.Body)
+	}
+	var got vectorResponse
+	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got.ID != "b" || !slices.Equal(got.Vector, []float32{1, 1}) {
+		t.Errorf("got %+v, want id b and vector [1,1]", got)
+	}
+
+	if rec := get(t, h, "/vectors/missing"); rec.Code != http.StatusNotFound {
+		t.Errorf("missing id: status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+}
+
+func TestSearchByID(t *testing.T) {
+	h := newSearchHandler(t)
+	if rec := postJSON(t, h, "/vectors", `{"id":"c","vector":[9,1]}`); rec.Code != http.StatusCreated {
+		t.Fatalf("setup insert: status = %d, body = %s", rec.Code, rec.Body)
+	}
+
+	resp := decodeSearch(t, postJSON(t, h, "/search", `{"id":"a","k":5,"metric":"l2"}`))
+	var got []string
+	for _, r := range resp.Results {
+		got = append(got, r.ID)
+	}
+	if want := []string{"c", "b"}; !slices.Equal(got, want) {
+		t.Errorf("order = %v, want %v (without a itself)", got, want)
+	}
+}
+
+func TestSearchByIDErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"missing id", `{"id":"missing","k":1,"metric":"l2"}`, http.StatusNotFound},
+		{"id and vector", `{"id":"a","vector":[1,0],"k":1,"metric":"l2"}`, http.StatusBadRequest},
+		{"neither id nor vector", `{"k":1,"metric":"l2"}`, http.StatusBadRequest},
+		{"k zero", `{"id":"a","k":0,"metric":"l2"}`, http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := postJSON(t, newSearchHandler(t), "/search", tt.body)
+			if rec.Code != tt.want {
+				t.Errorf("status = %d, want %d; body = %s", rec.Code, tt.want, rec.Body)
+			}
+		})
+	}
+}
