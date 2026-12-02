@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -26,9 +27,15 @@ type errorResponse struct {
 }
 
 type searchRequest struct {
+	ID     string    `json:"id"`
 	Vector []float32 `json:"vector"`
 	K      int       `json:"k"`
 	Metric string    `json:"metric"`
+}
+
+type vectorResponse struct {
+	ID     string    `json:"id"`
+	Vector []float32 `json:"vector"`
 }
 
 type searchResult struct {
@@ -83,6 +90,7 @@ func NewHandler(c *core.Collection) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", handleHealth)
 	mux.HandleFunc("POST /vectors", handleInsert(c))
+	mux.HandleFunc("GET /vectors/{id}", handleGet(c))
 	mux.HandleFunc("POST /search", handleSearch(c))
 	return mux
 }
@@ -114,6 +122,18 @@ func handleInsert(c *core.Collection) http.HandlerFunc {
 	}
 }
 
+func handleGet(c *core.Collection) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		vec, found := c.Get(id)
+		if !found {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("id %q not found", id))
+			return
+		}
+		writeJSON(w, http.StatusOK, vectorResponse{ID: id, Vector: vec})
+	}
+}
+
 func handleSearch(c *core.Collection) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req searchRequest
@@ -132,8 +152,25 @@ func handleSearch(c *core.Collection) http.HandlerFunc {
 			return
 		}
 
-		results, err := c.Search(req.Vector, req.K, metric)
-		if err != nil {
+		var results []core.Result
+		var err error
+		switch {
+		case req.ID != "" && req.Vector != nil:
+			writeError(w, http.StatusBadRequest, "send either id or vector, not both")
+			return
+		case req.ID != "":
+			results, err = c.SearchByID(req.ID, req.K, metric)
+		case req.Vector != nil:
+			results, err = c.Search(req.Vector, req.K, metric)
+		default:
+			writeError(w, http.StatusBadRequest, "send either id or vector")
+			return
+		}
+		switch {
+		case errors.Is(err, core.ErrNotFound):
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		case err != nil:
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}

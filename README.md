@@ -28,6 +28,14 @@ curl -X POST localhost:8080/search -d '{"vector":[1,0],"k":2,"metric":"l2"}'
 
 Vectors live in memory only, so they are lost when the server stops.
 
+To start with word vectors already loaded, pass a word2vec, GloVe or fastText text file. The dimension comes from the file:
+
+```sh
+go run ./cmd/faro -vectors data/cc.pt.300.100k.vec -limit 50000
+curl -X POST localhost:8080/search -d '{"id":"rei","k":5,"metric":"cosine"}'
+curl localhost:8080/vectors/rei
+```
+
 ## Why this exists
 
 Most people use vector databases as black boxes. Faro exists to understand and document the trade-offs behind them: recall vs. latency, memory cost, index build time, and durability.
@@ -61,12 +69,13 @@ The collection holds a read lock until all workers submit their candidates. Work
 
 ## HTTP API
 
-The server holds a single collection whose dimension is set with `-dim`. Requests and responses are JSON. Errors return `{"error": "message"}`.
+The server holds a single collection. Its dimension is set with `-dim`, or comes from the file loaded with `-vectors`. Requests and responses are JSON. Errors return `{"error": "message"}`.
 
 | Route | Request | Success | Errors |
 | --- | --- | --- | --- |
 | `POST /vectors` | `{"id": "a", "vector": [0.1, 0.2]}` | `201` `{"id": "a"}` | `400` invalid input, `409` duplicate ID |
-| `POST /search` | `{"vector": [0.1, 0.2], "k": 5, "metric": "cosine"}` | `200` `{"results": [{"id": "a", "distance": 0.01}]}` | `400` invalid input |
+| `GET /vectors/{id}` | | `200` `{"id": "a", "vector": [0.1, 0.2]}` | `404` unknown ID |
+| `POST /search` | `{"vector": [0.1, 0.2], "k": 5, "metric": "cosine"}` or `{"id": "a", "k": 5, "metric": "cosine"}` | `200` `{"results": [{"id": "a", "distance": 0.01}]}` | `400` invalid input, `404` unknown ID |
 | `GET /health` | | `200` `{"status": "ok"}` | |
 
 `metric` is required and case-sensitive:
@@ -76,6 +85,8 @@ The server holds a single collection whose dimension is set with `-dim`. Request
 | `l2` | Euclidean distance |
 | `cosine` | One minus cosine similarity |
 | `dot` | Negated dot product |
+
+With `id`, the search runs around that stored vector and leaves it out of the results. Send `id` or `vector`, not both.
 
 Results are ordered by ascending distance, with ties broken by ID. A `k` larger than the collection returns every vector, and an empty collection returns `"results": []`. Request bodies are limited to 1 MiB and must contain a single JSON object without unknown fields. A distance too large for `float32` returns `500`.
 
